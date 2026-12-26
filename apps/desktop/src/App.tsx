@@ -1,0 +1,872 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ReplayGuard, verifySignature } from "@bridgeos/crypto";
+import {
+  MAX_CLIPBOARD_BYTES,
+  MAX_FILE_CHUNK_BYTES,
+  type RemoteInputEvent,
+  verifyAndDecodeEnvelope,
+} from "@bridgeos/protocol";
+import type {
+  ActiveCallStatus,
+  AndroidNotificationItem,
+  AuditLogEntry,
+  CallAudioRoute,
+  CallLogEntry,
+  ClipboardItem,
+  ContactRecord,
+  DeviceIdentity,
+  DeviceTelemetry,
+  FileEntry,
+  FileTransferState,
+  MediaItem,
+  MirrorDiagnostics,
+  PairedDeviceRecord,
+  SmsMessage,
+  SmsThread,
+  TransportMode,
+} from "@bridgeos/shared-types";
+import { Sidebar, type NavTab } from "./components/Sidebar";
+import { HomePage } from "./pages/HomePage";
+import { CallsPage, PhonePage } from "./pages/PhoneCallsPages";
+import { MessagesPage } from "./pages/MessagesPage";
+import { FilesPage, GalleryPage } from "./pages/FilesGalleryPages";
+import { MirrorPage } from "./pages/MirrorPage";
+import { ClipboardPage, NotificationsPage } from "./pages/NotificationsClipboardPages";
+import { SettingsPage } from "./pages/SettingsPage";
+import {
+  type AdbDeviceInfo,
+  type BridgeSettings,
+  DEFAULT_BRIDGE_SETTINGS,
+  type DiscoveredLanDevice,
+  type PairingQrOffer,
+  RemoteWebRtcController,
+  type ScrcpyStatus,
+  createSignedProtocolString,
+  desktopApi,
+  isTauriRuntime,
+  sanitizeRemotePath,
+  sha256Hex,
+} from "./services/bridgeClient";
+
+const SETTINGS_KEY = "bridgeos.desktop.settings.v1";
+
+function loadSettings(): BridgeSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULT_BRIDGE_SETTINGS;
+    return { ...DEFAULT_BRIDGE_SETTINGS, ...(JSON.parse(raw) as Partial<BridgeSettings>) };
+  } catch {
+    return DEFAULT_BRIDGE_SETTINGS;
+  }
+}
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [settings, setSettings] = useState<BridgeSettings>(loadSettings);
+  const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
+  const [pairedDevices, setPairedDevices] = useState<PairedDeviceRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [adbDevices, setAdbDevices] = useState<AdbDeviceInfo[]>([]);
+  const [lanDevices, setLanDevices] = useState<DiscoveredLanDevice[]>([]);
+  const [pairingOffer, setPairingOffer] = useState<PairingQrOffer | null>(null);
+
+  const [transportMode, setTransportMode] = useState<TransportMode>("disconnected");
+  const [transportEndpoint, setTransportEndpoint] = useState<string | undefined>();
+  const [transportError, setTransportError] = useState<string | undefined>();
+  const [activePeerId, setActivePeerId] = useState<string | undefined>();
+
+  const [telemetry, setTelemetry] = useState<DeviceTelemetry | null>(null);
+  const [currentPath, setCurrentPath] = useState<string>("/");
+  const [fileEntries, setFileEntries] = useState<FileEntry[]>([]);
+  const [transfers, setTransfers] = useState<FileTransferState[]>([]);
+  const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [notifications, setNotifications] = useState<AndroidNotificationItem[]>([]);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardItem[]>([]);
+  const [contacts, setContacts] = useState<ContactRecord[]>([]);
+  const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
+  const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
+  const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
+  const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
+
+  const [scrcpyStatus, setScrcpyStatus] = useState<ScrcpyStatus | null>(null);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [remoteDiagnostics, setRemoteDiagnostics] = useState<Partial<MirrorDiagnostics>>({});
+  const [remoteControlActive, setRemoteControlActive] = useState(false);
+
+  const replayGuardRef = useRef(new ReplayGuard());
+  const lastClipboardHashRef = useRef<string>("");
+  const rtcRef = useRef<RemoteWebRtcController | null>(null);
+  const pairedRef = useRef<PairedDeviceRecord[]>([]);
+  const identityRef = useRef<DeviceIdentity | null>(null);
+  const settingsRef = useRef<BridgeSettings>(settings);
+
+  useEffect(() => {
+    pairedRef.current = pairedDevices;
+  }, [pairedDevices]);
+
+  useEffect(() => {
+    identityRef.current = identity;
+  }, [identity]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    if (settings.appearance === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", settings.appearance);
+    }
+  }, [settings]);
+
+  const sendMessage = useCallback(
+    async (type: string, payload: Record<string, unknown>, targetId?: string) => {
+      const id = identityRef.current;
+      if (!id) return;
+      const resolvedTargetId = targetId ?? activePeerId;
+      const json = await createSignedProtocolString({
+        type,
+        senderId: id.deviceId,
+        ...(resolvedTargetId ? { targetId: resolvedTargetId } : {}),
+        payload,
+      });
+      if (transportMode === "webrtc_direct" || transportMode === "webrtc_turn") {
+        const sent = rtcRef.current?.sendDataChannel(json);
+        if (!sent) throw new Error("WebRTC DataChannel is not open");
+      } else {
+        await desktopApi.sendTransportMessage(json);
+      }
+    },
+    [activePeerId, transportMode],
+  );
+
+  const refreshLocalState = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [id, paired, logs, adb, lan, scrcpy] = await Promise.all([
+        desktopApi.getIdentity(),
+        desktopApi.listPairedDevices(),
+        desktopApi.getAuditLogs(),
+        desktopApi.listAdbDevices().catch(() => []),
+        desktopApi.listDiscoveredLan().catch(() => []),
+        desktopApi.getScrcpyStatus().catch(() => null),
+      ]);
+      setIdentity(id);
+      setPairedDevices(paired);
+      setAuditLogs(logs);
+      setAdbDevices(adb);
+      setLanDevices(lan);
+      if (scrcpy) setScrcpyStatus(scrcpy);
+    } catch (err) {
+      setTransportError(String(err));
+    }
+  }, []);
+
+  const handleInboundRawMessage = useCallback(async (rawJson: string) => {
+    let parsed: {
+      type?: string;
+      senderId?: string;
+      payload?: Record<string, unknown>;
+      signatureB64?: string;
+    };
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+
+    const senderId = parsed.senderId ?? "";
+    const paired = pairedRef.current.find((d) => d.deviceId === senderId);
+    const revokedIds = new Set(pairedRef.current.filter((d) => d.revoked).map((d) => d.deviceId));
+
+    // Allow initial pair.accept using embedded public key, verified via signature
+    if (parsed.type === "pair.accept" && parsed.payload) {
+      const peerPub = String(parsed.payload.publicKeySpkiB64 ?? "");
+      const peerName = String(parsed.payload.deviceName ?? "Android Phone");
+      const peerModel = String(parsed.payload.model ?? "Android");
+      const peerOs = String(parsed.payload.osVersion ?? "Android");
+      const peerFp = String(parsed.payload.fingerprint ?? "");
+      if (!peerPub || !senderId || revokedIds.has(senderId)) return;
+
+      const check = await verifyAndDecodeEnvelope({
+        rawJson,
+        senderPublicKeySpkiB64: peerPub,
+        replayGuard: replayGuardRef.current,
+        revokedDeviceIds: revokedIds,
+      });
+      if (!check.ok) {
+        setTransportError(`Pairing rejected: ${check.reason}`);
+        return;
+      }
+
+      const record: PairedDeviceRecord = {
+        deviceId: senderId,
+        deviceName: peerName,
+        platform: "android",
+        model: peerModel,
+        osVersion: peerOs,
+        publicKeySpkiB64: peerPub,
+        fingerprint: peerFp,
+        pairedAt: Date.now(),
+        lastSeenAt: Date.now(),
+        revoked: false,
+      };
+      await desktopApi.upsertPairedDevice(record);
+      setActivePeerId(senderId);
+      setPairingOffer(null);
+      await refreshLocalState();
+      const confirmJson = await createSignedProtocolString({
+        type: "pair.confirm",
+        senderId: identityRef.current?.deviceId ?? "mac",
+        targetId: senderId,
+        payload: { accepted: true },
+      });
+      await desktopApi.sendTransportMessage(confirmJson).catch(() => {});
+      return;
+    }
+
+    if (!paired || paired.revoked) {
+      return;
+    }
+
+    const verified = await verifyAndDecodeEnvelope({
+      rawJson,
+      senderPublicKeySpkiB64: paired.publicKeySpkiB64,
+      replayGuard: replayGuardRef.current,
+      revokedDeviceIds: revokedIds,
+    });
+    if (!verified.ok) {
+      await desktopApi
+        .appendAuditLog({
+          eventType: verified.reason.includes("replay") ? "replay_blocked" : "session_rejected",
+          deviceId: senderId,
+          outcome: "deny",
+          summary: `Blocked message: ${verified.reason}`,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    setActivePeerId(senderId);
+    const { type, payload } = verified.envelope;
+
+    switch (type) {
+      case "device.telemetry":
+        setTelemetry(payload as unknown as DeviceTelemetry);
+        break;
+      case "files.list_res":
+        if (typeof payload.path === "string") setCurrentPath(payload.path);
+        if (Array.isArray(payload.entries)) setFileEntries(payload.entries as FileEntry[]);
+        break;
+      case "files.transfer_chunk": {
+        const transferId = String(payload.transferId ?? "");
+        const fileName = String(payload.fileName ?? "download.bin");
+        const offset = Number(payload.offset ?? 0);
+        const totalBytes = Number(payload.totalBytes ?? 0);
+        const dataB64 = String(payload.dataB64 ?? "");
+        const isFirst = offset === 0;
+        const destDir = await desktopApi.getDefaultDownloadsDir();
+        const savedPath = await desktopApi.writeDownloadChunkB64(
+          destDir,
+          fileName,
+          offset,
+          dataB64,
+          isFirst,
+        );
+        const chunkBytes = Math.floor((dataB64.length * 3) / 4);
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.transferId === transferId
+              ? {
+                  ...t,
+                  localPath: savedPath,
+                  transferredBytes: Math.min(totalBytes, offset + chunkBytes),
+                  completedChunks: t.completedChunks + 1,
+                  status: "active",
+                  updatedAt: Date.now(),
+                }
+              : t,
+          ),
+        );
+        break;
+      }
+      case "files.transfer_complete": {
+        const transferId = String(payload.transferId ?? "");
+        const expectedSha = typeof payload.sha256 === "string" ? payload.sha256 : "";
+        setTransfers((prev) =>
+          prev.map((t) => {
+            if (t.transferId !== transferId) return t;
+            if (t.direction === "download" && t.localPath && expectedSha) {
+              desktopApi.computeFileSha256(t.localPath).then(([actualSha]) => {
+                const ok = actualSha.toLowerCase() === expectedSha.toLowerCase();
+                setTransfers((curr) =>
+                  curr.map((item) =>
+                    item.transferId === transferId
+                      ? {
+                          ...item,
+                          sha256Expected: expectedSha,
+                          sha256Actual: actualSha,
+                          status: ok ? "completed" : "failed",
+                          ...(ok ? {} : { errorMessage: "SHA-256 verification mismatch!" }),
+                        }
+                      : item,
+                  ),
+                );
+              });
+            }
+            return { ...t, status: "verifying", updatedAt: Date.now() };
+          }),
+        );
+        break;
+      }
+      case "media.gallery_res":
+        if (Array.isArray(payload.items)) setMediaItems(payload.items as MediaItem[]);
+        break;
+      case "notifications.snapshot":
+        if (Array.isArray(payload.items)) {
+          setNotifications(payload.items as AndroidNotificationItem[]);
+        }
+        break;
+      case "notifications.event": {
+        const action = String(payload.action ?? "posted");
+        const item = payload.item as AndroidNotificationItem | undefined;
+        if (!item) break;
+        if (action === "removed") {
+          setNotifications((prev) => prev.filter((n) => n.key !== item.key));
+        } else {
+          setNotifications((prev) => [item, ...prev.filter((n) => n.key !== item.key)]);
+          if (settingsRef.current.notificationsEnabled && isTauriRuntime()) {
+            import("@tauri-apps/plugin-notification").then(({ sendNotification }) => {
+              sendNotification({ title: `${item.appName}: ${item.title}`, body: item.text });
+            }).catch(() => {});
+          }
+        }
+        break;
+      }
+      case "clipboard.sync": {
+        if (!settingsRef.current.clipboardSyncEnabled) break;
+        const text = String(payload.text ?? "");
+        const isSensitive = Boolean(payload.isSensitive);
+        const bytes = new TextEncoder().encode(text).byteLength;
+        if (!text || bytes > MAX_CLIPBOARD_BYTES) break;
+        const hash = await sha256Hex(text);
+        if (hash === lastClipboardHashRef.current) break;
+        lastClipboardHashRef.current = hash;
+        if (!isSensitive && isTauriRuntime()) {
+          await desktopApi.writeLocalClipboard(text).catch(() => {});
+        }
+        setClipboardHistory((prev) => [
+          {
+            id: verified.envelope.id,
+            text,
+            sourceDeviceId: senderId,
+            timestamp: verified.envelope.timestamp,
+            sha256: hash,
+            byteLength: bytes,
+            isSensitive,
+          },
+          ...prev.slice(0, 49),
+        ]);
+        break;
+      }
+      case "contacts.list_res":
+        if (Array.isArray(payload.contacts)) setContacts(payload.contacts as ContactRecord[]);
+        break;
+      case "calls.logs_res":
+        if (Array.isArray(payload.logs)) setCallLogs(payload.logs as CallLogEntry[]);
+        break;
+      case "calls.status":
+        setActiveCall(payload as unknown as ActiveCallStatus);
+        break;
+      case "sms.threads_res":
+        if (Array.isArray(payload.threads)) setSmsThreads(payload.threads as SmsThread[]);
+        break;
+      case "sms.messages_res":
+        if (typeof payload.threadId === "string" && Array.isArray(payload.messages)) {
+          setMessagesByThread((prev) => ({
+            ...prev,
+            [String(payload.threadId)]: payload.messages as SmsMessage[],
+          }));
+        }
+        break;
+      case "mirror.status":
+        setRemoteControlActive(Boolean(payload.running));
+        break;
+      default:
+        break;
+    }
+  }, [refreshLocalState]);
+
+  useEffect(() => {
+    refreshLocalState();
+    if (!isTauriRuntime()) return;
+
+    let unlistenMsg: (() => void) | undefined;
+    let unlistenTransport: (() => void) | undefined;
+    let unlistenLan: (() => void) | undefined;
+
+    import("@tauri-apps/api/event").then(async ({ listen }) => {
+      unlistenMsg = await listen<string>("bridge://message", (e) => {
+        handleInboundRawMessage(e.payload);
+      });
+      unlistenTransport = await listen<{
+        connected: boolean;
+        mode: TransportMode;
+        endpoint?: string;
+        lastError?: string;
+      }>("bridge://transport-status", (e) => {
+        setTransportMode(e.payload.connected ? e.payload.mode : "disconnected");
+        setTransportEndpoint(e.payload.endpoint);
+        setTransportError(e.payload.lastError);
+      });
+      unlistenLan = await listen<DiscoveredLanDevice>("bridge://lan-discovered", (e) => {
+        setLanDevices((prev) => [
+          e.payload,
+          ...prev.filter((d) => d.deviceId !== e.payload.deviceId),
+        ]);
+      });
+    });
+
+    const interval = setInterval(() => {
+      desktopApi.getScrcpyStatus().then(setScrcpyStatus).catch(() => {});
+      if (rtcRef.current) {
+        rtcRef.current.getStatsSummary().then(setRemoteDiagnostics).catch(() => {});
+      }
+    }, 2000);
+
+    return () => {
+      unlistenMsg?.();
+      unlistenTransport?.();
+      unlistenLan?.();
+      clearInterval(interval);
+    };
+  }, [handleInboundRawMessage, refreshLocalState]);
+
+  // Clipboard polling on Mac when sync enabled and connected
+  useEffect(() => {
+    if (!isTauriRuntime() || transportMode === "disconnected" || !settings.clipboardSyncEnabled) {
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const text = await desktopApi.readLocalClipboard();
+        const bytes = new TextEncoder().encode(text).byteLength;
+        if (!text || bytes > MAX_CLIPBOARD_BYTES) return;
+        const hash = await sha256Hex(text);
+        if (hash === lastClipboardHashRef.current) return;
+        lastClipboardHashRef.current = hash;
+        await sendMessage("clipboard.sync", {
+          text,
+          sha256: hash,
+          byteLength: bytes,
+          isSensitive: false,
+        });
+      } catch {
+        // ignore empty/non-text pasteboard
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [sendMessage, settings.clipboardSyncEnabled, transportMode]);
+
+  const handleEmergencyDisconnect = async () => {
+    rtcRef.current?.close();
+    setRemoteStream(null);
+    setRemoteControlActive(false);
+    if (isTauriRuntime()) {
+      await desktopApi.emergencyDisconnect();
+    }
+    setTransportMode("disconnected");
+    setTransportEndpoint(undefined);
+    refreshLocalState();
+  };
+
+  const handleConnectRemote = async (targetDeviceId: string) => {
+    if (!identity || !settings.signalingUrl.trim()) return;
+    rtcRef.current?.close();
+    const ctrl = new RemoteWebRtcController({
+      onControlMessage: handleInboundRawMessage,
+      onRemoteStream: setRemoteStream,
+      onStateChange: (mode, error) => {
+        setTransportMode(mode);
+        setTransportError(error);
+      },
+      signFn: (canonical) => desktopApi.signCanonicalPayload(canonical),
+    });
+    rtcRef.current = ctrl;
+    const roomId = [identity.deviceId, targetDeviceId].sort().join("_").replace(/[^a-zA-Z0-9_-]/g, "");
+    await ctrl.connect({
+      signalingUrl: settings.signalingUrl.trim(),
+      roomId,
+      localDeviceId: identity.deviceId,
+      targetDeviceId,
+      publicKeySpkiB64: identity.publicKeySpkiB64,
+      ...(settings.customTurnUrls
+        ? {
+            customTurn: {
+              urls: settings.customTurnUrls,
+              username: settings.customTurnUsername,
+              credential: settings.customTurnCredential,
+            },
+          }
+        : {}),
+    });
+    setActivePeerId(targetDeviceId);
+  };
+
+  const handleUploadPick = async () => {
+    if (!isTauriRuntime()) return;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ multiple: false });
+    if (!picked || typeof picked !== "string") return;
+
+    const [sha256, totalBytes] = await desktopApi.computeFileSha256(picked);
+    const fileName = picked.split("/").pop() || "upload.bin";
+    const transferId = crypto.randomUUID();
+    const chunkSize = MAX_FILE_CHUNK_BYTES;
+    const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+
+    const entry: FileTransferState = {
+      transferId,
+      direction: "upload",
+      fileName,
+      remotePath: currentPath === "/" ? `/${fileName}` : `${currentPath}/${fileName}`,
+      localPath: picked,
+      totalBytes,
+      transferredBytes: 0,
+      chunkSize,
+      completedChunks: 0,
+      totalChunks,
+      sha256Expected: sha256,
+      status: "active",
+      bytesPerSecond: 0,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    setTransfers((prev) => [entry, ...prev]);
+
+    await sendMessage("files.transfer_init", {
+      transferId,
+      direction: "upload",
+      fileName,
+      remotePath: entry.remotePath,
+      totalBytes,
+      sha256,
+    });
+
+    for (let offset = 0, idx = 0; offset < totalBytes; offset += chunkSize, idx++) {
+      const dataB64 = await desktopApi.readFileChunkB64(picked, offset, chunkSize);
+      await sendMessage("files.transfer_chunk", {
+        transferId,
+        chunkIndex: idx,
+        offset,
+        totalBytes,
+        dataB64,
+      });
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.transferId === transferId
+            ? {
+                ...t,
+                transferredBytes: Math.min(totalBytes, offset + chunkSize),
+                completedChunks: idx + 1,
+                updatedAt: Date.now(),
+              }
+            : t,
+        ),
+      );
+    }
+
+    await sendMessage("files.transfer_complete", { transferId, sha256 });
+    setTransfers((prev) =>
+      prev.map((t) =>
+        t.transferId === transferId ? { ...t, status: "completed", sha256Actual: sha256 } : t,
+      ),
+    );
+  };
+
+  const handleDownloadFile = async (entry: FileEntry) => {
+    const safe = sanitizeRemotePath(entry.path);
+    if (!safe.ok) return;
+    const transferId = crypto.randomUUID();
+    setTransfers((prev) => [
+      {
+        transferId,
+        direction: "download",
+        fileName: entry.name,
+        remotePath: safe.normalized,
+        localPath: "",
+        totalBytes: entry.sizeBytes,
+        transferredBytes: 0,
+        chunkSize: MAX_FILE_CHUNK_BYTES,
+        completedChunks: 0,
+        totalChunks: Math.max(1, Math.ceil(entry.sizeBytes / MAX_FILE_CHUNK_BYTES)),
+        status: "active",
+        bytesPerSecond: 0,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      ...prev,
+    ]);
+    await sendMessage("files.transfer_init", {
+      transferId,
+      direction: "download",
+      remotePath: safe.normalized,
+      fileName: entry.name,
+    });
+  };
+
+  const connected = transportMode !== "disconnected";
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        transportMode={transportMode}
+        unreadNotifications={notifications.length}
+        activeTransfers={transfers.filter((t) => t.status === "active").length}
+        onEmergencyDisconnect={handleEmergencyDisconnect}
+      />
+
+      <main className="main-area">
+        {(remoteControlActive || scrcpyStatus?.running) && (
+          <div className="remote-banner">
+            <span>
+              ● Remote Screen Control Active ({scrcpyStatus?.running ? "Local scrcpy" : "WebRTC MediaProjection"})
+            </span>
+            <button type="button" className="btn btn-danger" onClick={handleEmergencyDisconnect}>
+              Stop Now
+            </button>
+          </div>
+        )}
+
+        <header className="topbar">
+          <div style={{ fontWeight: 700, fontSize: 15, textTransform: "capitalize" }}>
+            {activeTab === "mirror" ? "Screen Mirror" : activeTab}
+          </div>
+          <div className="topbar-actions">
+            {telemetry && (
+              <span className="pill">
+                {telemetry.batteryPercent}% {telemetry.isCharging ? "⚡" : ""}
+              </span>
+            )}
+            <span className={`pill ${connected ? "ok" : "warn"}`}>
+              {connected ? `Connected · ${transportMode}` : "Not Connected"}
+            </span>
+          </div>
+        </header>
+
+        <div className="page-scroll">
+          {activeTab === "home" && (
+            <HomePage
+              identity={identity}
+              telemetry={telemetry}
+              transportMode={transportMode}
+              {...(transportEndpoint ? { transportEndpoint } : {})}
+              {...(transportError ? { transportError } : {})}
+              adbDevices={adbDevices}
+              lanDevices={lanDevices}
+              pairedDevices={pairedDevices}
+              auditLogs={auditLogs}
+              pairingOffer={pairingOffer}
+              signalingUrl={settings.signalingUrl}
+              onRefreshDiscovery={refreshLocalState}
+              onGenerateQr={async () => {
+                const offer = await desktopApi.generatePairingQr(settings.signalingUrl || undefined);
+                setPairingOffer(offer);
+                refreshLocalState();
+              }}
+              onConnectUsb={async (serial) => {
+                try {
+                  await desktopApi.connectUsbBridge(serial);
+                } catch (err) {
+                  setTransportError(String(err));
+                }
+              }}
+              onConnectLan={async (host, port) => {
+                try {
+                  await desktopApi.connectLanBridge(host, port);
+                } catch (err) {
+                  setTransportError(String(err));
+                }
+              }}
+              onConnectRemote={handleConnectRemote}
+              onDisconnect={handleEmergencyDisconnect}
+            />
+          )}
+
+          {activeTab === "phone" && (
+            <PhonePage
+              connected={connected}
+              contacts={contacts}
+              activeCall={activeCall}
+              onRefreshContacts={() => sendMessage("contacts.list_req", {})}
+              onCallAction={(action) => sendMessage("calls.action_req", action)}
+            />
+          )}
+
+          {activeTab === "calls" && (
+            <CallsPage
+              connected={connected}
+              callLogs={callLogs}
+              onRefreshLogs={() => sendMessage("calls.logs_req", {})}
+              onDialNumber={(number) => {
+                setActiveTab("phone");
+                sendMessage("calls.action_req", { type: "dial", number });
+              }}
+            />
+          )}
+
+          {activeTab === "messages" && (
+            <MessagesPage
+              connected={connected}
+              threads={smsThreads}
+              messagesByThread={messagesByThread}
+              onRefreshThreads={() => sendMessage("sms.threads_req", {})}
+              onLoadThread={(threadId) => sendMessage("sms.messages_req", { threadId })}
+              onSendSms={(address, body) => sendMessage("sms.send_req", { address, body })}
+            />
+          )}
+
+          {activeTab === "files" && (
+            <FilesPage
+              connected={connected}
+              currentPath={currentPath}
+              entries={fileEntries}
+              transfers={transfers}
+              onNavigate={(path) => {
+                const safe = sanitizeRemotePath(path);
+                if (safe.ok) sendMessage("files.list_req", { path: safe.normalized });
+              }}
+              onSearch={(query) => sendMessage("files.list_req", { path: currentPath, query })}
+              onUploadPick={handleUploadPick}
+              onDownload={handleDownloadFile}
+              onMkdir={(folderName) =>
+                sendMessage("files.mkdir_req", {
+                  path: currentPath === "/" ? `/${folderName}` : `${currentPath}/${folderName}`,
+                })
+              }
+              onRename={(entry, newName) =>
+                sendMessage("files.rename_req", { path: entry.path, newName })
+              }
+              onDelete={(entry) => sendMessage("files.delete_req", { path: entry.path })}
+              onTransferAction={(transferId, action) =>
+                sendMessage("files.transfer_control", { transferId, action })
+              }
+            />
+          )}
+
+          {activeTab === "gallery" && (
+            <GalleryPage
+              connected={connected}
+              items={mediaItems}
+              onRefreshGallery={() => sendMessage("media.gallery_req", { limit: 120 })}
+              onDownloadMedia={(item) =>
+                handleDownloadFile({
+                  id: item.id,
+                  name: item.name,
+                  path: item.contentUri,
+                  parentPath: "/",
+                  isDirectory: false,
+                  sizeBytes: item.sizeBytes,
+                  mimeType: item.mimeType,
+                  modifiedAt: item.takenAt,
+                  contentUri: item.contentUri,
+                })
+              }
+            />
+          )}
+
+          {activeTab === "mirror" && (
+            <MirrorPage
+              connected={connected}
+              adbDevices={adbDevices}
+              scrcpyStatus={scrcpyStatus}
+              remoteStream={remoteStream}
+              remoteDiagnostics={remoteDiagnostics}
+              onStartScrcpy={async (opts) => {
+                const st = await desktopApi.startScrcpyMirror(opts);
+                setScrcpyStatus(st);
+              }}
+              onStopScrcpy={async () => {
+                const st = await desktopApi.stopScrcpyMirror();
+                setScrcpyStatus(st);
+              }}
+              onStartRemoteMirror={(opts) => sendMessage("mirror.start_req", opts)}
+              onStopRemoteMirror={() => sendMessage("mirror.stop_req", {})}
+              onSendRemoteInput={(event: RemoteInputEvent) =>
+                sendMessage("mirror.input_event", event as unknown as Record<string, unknown>)
+              }
+            />
+          )}
+
+          {activeTab === "notifications" && (
+            <NotificationsPage
+              connected={connected}
+              notifications={notifications}
+              onRefresh={() => sendMessage("notifications.snapshot", { request: true })}
+              onDismiss={(key) => {
+                setNotifications((prev) => prev.filter((n) => n.key !== key));
+                sendMessage("notifications.dismiss_req", { key });
+              }}
+            />
+          )}
+
+          {activeTab === "clipboard" && (
+            <ClipboardPage
+              connected={connected}
+              syncEnabled={settings.clipboardSyncEnabled}
+              onToggleSync={(clipboardSyncEnabled) =>
+                setSettings((prev) => ({ ...prev, clipboardSyncEnabled }))
+              }
+              history={clipboardHistory}
+              onPushMacClipboard={async (text) => {
+                const bytes = new TextEncoder().encode(text).byteLength;
+                if (bytes > MAX_CLIPBOARD_BYTES) return;
+                const hash = await sha256Hex(text);
+                lastClipboardHashRef.current = hash;
+                await sendMessage("clipboard.sync", {
+                  text,
+                  sha256: hash,
+                  byteLength: bytes,
+                  isSensitive: false,
+                });
+                setClipboardHistory((prev) => [
+                  {
+                    id: crypto.randomUUID(),
+                    text,
+                    sourceDeviceId: identity?.deviceId ?? "mac",
+                    timestamp: Date.now(),
+                    sha256: hash,
+                    byteLength: bytes,
+                    isSensitive: false,
+                  },
+                  ...prev,
+                ]);
+              }}
+              onCopyToMac={(text) => desktopApi.writeLocalClipboard(text)}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsPage
+              identity={identity}
+              settings={settings}
+              pairedDevices={pairedDevices}
+              auditLogs={auditLogs}
+              onUpdateSettings={setSettings}
+              onRevokeDevice={async (deviceId) => {
+                await sendMessage("session.revoke", { targetDeviceId: deviceId }, deviceId).catch(
+                  () => {},
+                );
+                await desktopApi.revokePairedDevice(deviceId);
+                refreshLocalState();
+              }}
+            />
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+export default App;

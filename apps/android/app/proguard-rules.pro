@@ -1,0 +1,2 @@
+-keep class dev.bridgeos.app.** { *; }
+-keep class org.webrtc.** { *; }

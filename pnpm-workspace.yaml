@@ -3,6 +3,11 @@ packages:
   - "cloud/*"
   - "apps/desktop"
 
+allowBuilds:
+  esbuild: set this to true or false
+  sharp: set this to true or false
+  workerd: set this to true or false
+
 onlyBuiltDependencies:
   - esbuild
   - sharp

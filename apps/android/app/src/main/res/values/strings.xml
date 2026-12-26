@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BridgeOS</string>
+    <string name="notification_listener_label">BridgeOS Notification Sync</string>
+    <string name="accessibility_service_label">BridgeOS Remote Control</string>
+    <string name="accessibility_service_description">Allows your paired and cryptographically authenticated Mac to perform tap, swipe, scroll, and navigation gestures during an active screen-mirroring session.</string>
+</resources>
