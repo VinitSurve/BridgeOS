@@ -198,6 +198,12 @@ class BridgeServerService : Service() {
             cellularAudioNote = probe.note,
             lastStatusNote = "BridgeOS listening on :$WS_PORT (USB/LAN ready)",
         )
+
+        // Auto-reconnect remote Cloudflare signaling if a paired Mac already has a signalingUrl saved
+        val pairedWithSignal = crypto.listPairedMacs().firstOrNull { !it.revoked && !it.signalingUrl.isNullOrBlank() }
+        if (pairedWithSignal?.signalingUrl != null) {
+            connectRemoteSignaling(pairedWithSignal.signalingUrl, pairedWithSignal.deviceId)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -259,7 +265,8 @@ class BridgeServerService : Service() {
                 val challenge = qr.getString("challengeNonce")
                 val endpoints = qr.getJSONArray("lanEndpoints")
                 val sigUrl = qr.optString("signalingUrl", "").takeIf { it.isNotEmpty() }
-                val sigInput = JSONObject().apply {
+                val qrSig = qr.optString("signatureB64", "")
+                val sigObj = JSONObject().apply {
                     put("v", 1)
                     put("deviceId", macId)
                     put("deviceName", macName)
@@ -269,10 +276,13 @@ class BridgeServerService : Service() {
                     put("challengeNonce", challenge)
                     put("expiresAt", expiresAt)
                     put("lanEndpoints", endpoints)
-                    put("signalingUrl", sigUrl ?: JSONObject.NULL)
-                }.toString()
-
-                // Verify Mac signature if canonical matches, or trust explicit user QR scan
+                    if (sigUrl != null) put("signalingUrl", sigUrl)
+                }
+                val sigInput = CryptoUtils.canonicalJson(sigObj)
+                if (qrSig.isEmpty() || !crypto.verifySignature(macPub, sigInput.toByteArray(Charsets.UTF_8), qrSig)) {
+                    onResult(false, "QR signature verification failed. Rejecting untrusted pairing offer.")
+                    return@launch
+                }
                 val fp = CryptoUtils.computeFingerprint(
                     android.util.Base64.decode(macPub, android.util.Base64.DEFAULT),
                 )
@@ -367,8 +377,9 @@ class BridgeServerService : Service() {
         val targetMac = peerMacId ?: crypto.listPairedMacs().firstOrNull { !it.revoked }?.deviceId ?: return
         activeMacId = targetMac
         val myId = crypto.getOrCreateIdentity()
-        val roomId = listOf(myId.deviceId, targetMac).sorted().joinToString("_")
-            .replace(Regex("[^a-zA-Z0-9_-]"), "")
+        val roomId = CryptoUtils.sha256Hex(
+            listOf(myId.deviceId, targetMac).sorted().joinToString(":").toByteArray(Charsets.UTF_8),
+        ).take(32)
 
         scope.launch {
             val iceConfig = try {
@@ -396,10 +407,23 @@ class BridgeServerService : Service() {
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val obj = JSONObject(text)
-                        if (obj.optString("type") == "relayed") {
+                        val msgType = obj.optString("type")
+                        if (msgType == "registered") {
+                            val peers = obj.optJSONArray("otherPeers")
+                            if (peers != null && peers.length() > 0) {
+                                sendSignalRelay("rtc.ready", JSONObject())
+                            }
+                            return
+                        }
+                        if (msgType == "peer_online") {
+                            sendSignalRelay("rtc.ready", JSONObject())
+                            return
+                        }
+                        if (msgType == "relayed") {
                             val payload = obj.optJSONObject("payload") ?: return
                             when (payload.optString("kind")) {
                                 "rtc.offer" -> mirrorManager.handleRemoteOffer(payload.optString("sdp"))
+                                "rtc.answer" -> mirrorManager.handleRemoteAnswer(payload.optString("sdp"))
                                 "rtc.ice_candidate" -> payload.optJSONObject("candidate")?.let {
                                     mirrorManager.addRemoteIceCandidate(it)
                                 }
@@ -448,8 +472,14 @@ class BridgeServerService : Service() {
         signalingSocket?.send(buildWorkerSignal("relay", target, full))
     }
 
-    fun startProjectionCapture(resultData: Intent, width: Int = 720, height: Int = 1600, fps: Int = 30) {
-        mirrorManager.startScreenCapture(resultData, width, height, fps)
+    fun startProjectionCapture(
+        resultData: Intent,
+        width: Int = 720,
+        height: Int = 1600,
+        fps: Int = 30,
+        bitRateBps: Int = 4_000_000,
+    ) {
+        mirrorManager.startScreenCapture(resultData, width, height, fps, bitRateBps)
     }
 
     private fun startLocalServerAndDiscovery() {
@@ -544,6 +574,14 @@ class BridgeServerService : Service() {
 
         val p = decoded.payload
         when (decoded.type) {
+            "session.ping" -> {
+                sendSignedToActiveMac(
+                    "session.pong",
+                    JSONObject().apply {
+                        put("sentAt", p.optLong("sentAt", System.currentTimeMillis()))
+                    },
+                )
+            }
             "session.revoke" -> {
                 crypto.revokeMac(decoded.senderId)
                 emergencyDisconnect()
@@ -577,13 +615,29 @@ class BridgeServerService : Service() {
                     sendSignedToActiveMac("files.list_res", storageProvider.listDirectory(parent))
                 }
             }
+            "files.transfer_control" -> {
+                val transferId = p.optString("transferId", "")
+                val action = p.optString("action", "")
+                if (transferId.isNotEmpty()) {
+                    transferControlState[transferId] = action
+                }
+            }
             "files.transfer_init" -> {
                 val direction = p.optString("direction", "download")
                 val transferId = p.optString("transferId", "")
                 val fileName = p.optString("fileName", "file.bin")
                 val remotePath = p.optString("remotePath", "")
+                val startOffset = p.optLong("offset", 0L)
                 if (direction == "download") {
-                    val result = storageProvider.streamFileForDownload(remotePath) { offset, total, dataB64 ->
+                    transferControlState[transferId] = "active"
+                    val result = storageProvider.streamFileForDownload(
+                        remotePathOrUri = remotePath,
+                        startOffset = startOffset,
+                        shouldContinue = {
+                            transferControlState[transferId] != "cancelled" &&
+                                transferControlState[transferId] != "paused"
+                        },
+                    ) { offset, total, dataB64 ->
                         sendSignedToActiveMac(
                             "files.transfer_chunk",
                             JSONObject().apply {
@@ -596,6 +650,7 @@ class BridgeServerService : Service() {
                         )
                     }
                     if (result != null) {
+                        transferControlState.remove(transferId)
                         sendSignedToActiveMac(
                             "files.transfer_complete",
                             JSONObject().apply {
@@ -634,6 +689,22 @@ class BridgeServerService : Service() {
                 val limit = p.optInt("limit", 80).coerceIn(1, 200)
                 val items = storageProvider.queryMediaGallery(limit)
                 sendSignedToActiveMac("media.gallery_res", JSONObject().put("items", items))
+            }
+            "media.preview_req" -> {
+                val mediaId = p.optString("mediaId", "")
+                val contentUri = p.optString("contentUri", "")
+                val mediaType = p.optString("mediaType", "image")
+                val preview = storageProvider.loadPreviewDataB64(contentUri, mediaType)
+                if (preview != null) {
+                    sendSignedToActiveMac(
+                        "media.preview_res",
+                        JSONObject().apply {
+                            put("mediaId", mediaId)
+                            put("dataB64", preview.first)
+                            put("mimeType", preview.second)
+                        },
+                    )
+                }
             }
             "notifications.snapshot" -> {
                 val items = BridgeNotificationListener.instance?.getSnapshotArray() ?: org.json.JSONArray()
@@ -701,9 +772,15 @@ class BridgeServerService : Service() {
             }
             "mirror.start_req" -> {
                 // MediaProjection requires explicit user consent dialog on Android
+                val maxSize = p.optInt("maxSize", 720)
+                val maxFps = p.optInt("maxFps", 30)
+                val bitRateBps = p.optInt("bitRateBps", 4_000_000)
                 val intent = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     putExtra("request_media_projection", true)
+                    putExtra("mirror_max_size", maxSize)
+                    putExtra("mirror_max_fps", maxFps)
+                    putExtra("mirror_bitrate_bps", bitRateBps)
                 }
                 startActivity(intent)
             }
@@ -717,6 +794,7 @@ class BridgeServerService : Service() {
     }
 
     private val pendingUploads = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val transferControlState = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun sendSignedToActiveMac(type: String, payload: JSONObject) {
         val myId = crypto.getOrCreateIdentity()

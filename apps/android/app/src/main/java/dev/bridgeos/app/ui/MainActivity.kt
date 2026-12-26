@@ -72,11 +72,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var pendingMaxSize: Int = 720
+    private var pendingMaxFps: Int = 30
+    private var pendingBitRateBps: Int = 4_000_000
+
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK && res.data != null) {
-            bridgeService?.startProjectionCapture(res.data!!)
+            bridgeService?.startProjectionCapture(
+                res.data!!,
+                width = pendingMaxSize,
+                height = (pendingMaxSize * 20) / 9,
+                fps = pendingMaxFps,
+                bitRateBps = pendingBitRateBps,
+            )
         }
     }
 
@@ -117,6 +127,9 @@ class MainActivity : ComponentActivity() {
 
     private fun handleProjectionIntent(intent: Intent?) {
         if (intent?.getBooleanExtra("request_media_projection", false) == true) {
+            pendingMaxSize = intent.getIntExtra("mirror_max_size", 720)
+            pendingMaxFps = intent.getIntExtra("mirror_max_fps", 30)
+            pendingBitRateBps = intent.getIntExtra("mirror_bitrate_bps", 4_000_000)
             requestMediaProjection()
         }
     }
@@ -140,7 +153,7 @@ fun BridgeAndroidApp(
     var pairedMacs by remember { mutableStateOf(crypto.listPairedMacs()) }
     var manualQrInput by remember { mutableStateOf("") }
     var pairingFeedback by remember { mutableStateOf("") }
-    var workerUrlInput by remember { mutableStateOf("") }
+    var workerUrlInput by remember { mutableStateOf("https://bridgeos-signaling.survevinit56.workers.dev") }
 
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents

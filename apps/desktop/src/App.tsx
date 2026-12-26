@@ -41,6 +41,7 @@ import {
   type PairingQrOffer,
   RemoteWebRtcController,
   type ScrcpyStatus,
+  computeSignalingRoomId,
   createSignedProtocolString,
   desktopApi,
   isTauriRuntime,
@@ -87,6 +88,10 @@ export function App() {
   const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
   const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
+  const [smsStatusNote, setSmsStatusNote] = useState<string | undefined>();
+  const [previewDataById, setPreviewDataById] = useState<
+    Record<string, { dataUrl: string; mimeType: string }>
+  >({});
 
   const [scrcpyStatus, setScrcpyStatus] = useState<ScrcpyStatus | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
@@ -99,6 +104,10 @@ export function App() {
   const pairedRef = useRef<PairedDeviceRecord[]>([]);
   const identityRef = useRef<DeviceIdentity | null>(null);
   const settingsRef = useRef<BridgeSettings>(settings);
+  const transferFlagsRef = useRef<Map<string, "active" | "paused" | "cancelled">>(new Map());
+  const lastTargetRef = useRef<{ mode: "usb"; serial: string } | { mode: "lan"; host: string; port: number } | null>(null);
+  const manualDisconnectRef = useRef<boolean>(false);
+  const rttMsRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     pairedRef.current = pairedDevices;
@@ -251,8 +260,36 @@ export function App() {
 
     switch (type) {
       case "device.telemetry":
-        setTelemetry(payload as unknown as DeviceTelemetry);
+        setTelemetry({
+          ...(payload as unknown as DeviceTelemetry),
+          ...(rttMsRef.current !== undefined ? { rttMs: rttMsRef.current } : {}),
+        });
         break;
+      case "session.pong":
+        if (typeof payload.sentAt === "number") {
+          rttMsRef.current = Math.max(1, Date.now() - payload.sentAt);
+        }
+        break;
+      case "files.op_res": {
+        const tid = String(payload.transferId ?? "");
+        const verifiedOk = Boolean(payload.verified);
+        const actual = typeof payload.sha256 === "string" ? payload.sha256 : undefined;
+        if (tid) {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.transferId === tid
+                ? {
+                    ...t,
+                    status: verifiedOk ? "completed" : "failed",
+                    ...(actual ? { sha256Actual: actual } : {}),
+                    ...(verifiedOk ? {} : { errorMessage: "Remote SHA-256 verification failed" }),
+                  }
+                : t,
+            ),
+          );
+        }
+        break;
+      }
       case "files.list_res":
         if (typeof payload.path === "string") setCurrentPath(payload.path);
         if (Array.isArray(payload.entries)) setFileEntries(payload.entries as FileEntry[]);
@@ -321,6 +358,18 @@ export function App() {
       case "media.gallery_res":
         if (Array.isArray(payload.items)) setMediaItems(payload.items as MediaItem[]);
         break;
+      case "media.preview_res": {
+        const mediaId = String(payload.mediaId ?? "");
+        const dataB64 = typeof payload.dataB64 === "string" ? payload.dataB64 : "";
+        const mimeType = typeof payload.mimeType === "string" ? payload.mimeType : "image/jpeg";
+        if (mediaId && dataB64) {
+          setPreviewDataById((prev) => ({
+            ...prev,
+            [mediaId]: { dataUrl: `data:${mimeType};base64,${dataB64}`, mimeType },
+          }));
+        }
+        break;
+      }
       case "notifications.snapshot":
         if (Array.isArray(payload.items)) {
           setNotifications(payload.items as AndroidNotificationItem[]);
@@ -388,6 +437,11 @@ export function App() {
           }));
         }
         break;
+      case "sms.send_res":
+        setSmsStatusNote(
+          payload.ok ? "SMS sent via Android." : `SMS failed: ${String(payload.error ?? "Permission denied")}`,
+        );
+        break;
       case "mirror.status":
         setRemoteControlActive(Boolean(payload.running));
         break;
@@ -441,6 +495,47 @@ export function App() {
     };
   }, [handleInboundRawMessage, refreshLocalState]);
 
+  // Periodic RTT ping & bounded auto-reconnect on unexpected drop
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (transportMode !== "disconnected") {
+      const pingTimer = setInterval(() => {
+        sendMessage("session.ping", { sentAt: Date.now() }).catch(() => {});
+      }, 10_000);
+      return () => clearInterval(pingTimer);
+    }
+
+    if (!settings.autoReconnect || manualDisconnectRef.current || !lastTargetRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    let attempt = 0;
+    const tryReconnect = async () => {
+      while (!cancelled && attempt < 5) {
+        const delayMs = Math.min(30_000, 2000 * 2 ** attempt);
+        attempt++;
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (cancelled || manualDisconnectRef.current || !lastTargetRef.current) return;
+        try {
+          const target = lastTargetRef.current;
+          if (target.mode === "usb") {
+            await desktopApi.connectUsbBridge(target.serial);
+          } else {
+            await desktopApi.connectLanBridge(target.host, target.port);
+          }
+          return;
+        } catch {
+          // retry with exponential backoff up to 5 attempts
+        }
+      }
+    };
+    tryReconnect();
+    return () => {
+      cancelled = true;
+    };
+  }, [sendMessage, settings.autoReconnect, transportMode]);
+
   // Clipboard polling on Mac when sync enabled and connected
   useEffect(() => {
     if (!isTauriRuntime() || transportMode === "disconnected" || !settings.clipboardSyncEnabled) {
@@ -468,6 +563,8 @@ export function App() {
   }, [sendMessage, settings.clipboardSyncEnabled, transportMode]);
 
   const handleEmergencyDisconnect = async () => {
+    manualDisconnectRef.current = true;
+    lastTargetRef.current = null;
     rtcRef.current?.close();
     setRemoteStream(null);
     setRemoteControlActive(false);
@@ -481,6 +578,7 @@ export function App() {
 
   const handleConnectRemote = async (targetDeviceId: string) => {
     if (!identity || !settings.signalingUrl.trim()) return;
+    manualDisconnectRef.current = false;
     rtcRef.current?.close();
     const ctrl = new RemoteWebRtcController({
       onControlMessage: handleInboundRawMessage,
@@ -492,7 +590,7 @@ export function App() {
       signFn: (canonical) => desktopApi.signCanonicalPayload(canonical),
     });
     rtcRef.current = ctrl;
-    const roomId = [identity.deviceId, targetDeviceId].sort().join("_").replace(/[^a-zA-Z0-9_-]/g, "");
+    const roomId = await computeSignalingRoomId(identity.deviceId, targetDeviceId);
     await ctrl.connect({
       signalingUrl: settings.signalingUrl.trim(),
       roomId,
@@ -543,6 +641,7 @@ export function App() {
     };
     setTransfers((prev) => [entry, ...prev]);
 
+    transferFlagsRef.current.set(transferId, "active");
     await sendMessage("files.transfer_init", {
       transferId,
       direction: "upload",
@@ -553,6 +652,15 @@ export function App() {
     });
 
     for (let offset = 0, idx = 0; offset < totalBytes; offset += chunkSize, idx++) {
+      while (transferFlagsRef.current.get(transferId) === "paused") {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (transferFlagsRef.current.get(transferId) === "cancelled") {
+        setTransfers((prev) =>
+          prev.map((t) => (t.transferId === transferId ? { ...t, status: "cancelled" } : t)),
+        );
+        return;
+      }
       const dataB64 = await desktopApi.readFileChunkB64(picked, offset, chunkSize);
       await sendMessage("files.transfer_chunk", {
         transferId,
@@ -578,9 +686,46 @@ export function App() {
     await sendMessage("files.transfer_complete", { transferId, sha256 });
     setTransfers((prev) =>
       prev.map((t) =>
-        t.transferId === transferId ? { ...t, status: "completed", sha256Actual: sha256 } : t,
+        t.transferId === transferId ? { ...t, status: "verifying" } : t,
       ),
     );
+  };
+
+  const handleTransferControl = async (
+    transferId: string,
+    action: "pause" | "resume" | "cancel" | "retry",
+  ) => {
+    const t = transfers.find((item) => item.transferId === transferId);
+    if (!t) return;
+    if (action === "pause") {
+      transferFlagsRef.current.set(transferId, "paused");
+      setTransfers((prev) =>
+        prev.map((item) => (item.transferId === transferId ? { ...item, status: "paused" } : item)),
+      );
+    } else if (action === "resume" || action === "retry") {
+      transferFlagsRef.current.set(transferId, "active");
+      setTransfers((prev) =>
+        prev.map((item) => (item.transferId === transferId ? { ...item, status: "active" } : item)),
+      );
+      if (t.direction === "download") {
+        await sendMessage("files.transfer_init", {
+          transferId: t.transferId,
+          direction: "download",
+          remotePath: t.remotePath,
+          fileName: t.fileName,
+          offset: t.transferredBytes,
+        });
+        return;
+      }
+    } else if (action === "cancel") {
+      transferFlagsRef.current.set(transferId, "cancelled");
+      setTransfers((prev) =>
+        prev.map((item) =>
+          item.transferId === transferId ? { ...item, status: "cancelled" } : item,
+        ),
+      );
+    }
+    await sendMessage("files.transfer_control", { transferId, action }).catch(() => {});
   };
 
   const handleDownloadFile = async (entry: FileEntry) => {
@@ -677,6 +822,8 @@ export function App() {
               }}
               onConnectUsb={async (serial) => {
                 try {
+                  manualDisconnectRef.current = false;
+                  lastTargetRef.current = { mode: "usb", serial };
                   await desktopApi.connectUsbBridge(serial);
                 } catch (err) {
                   setTransportError(String(err));
@@ -684,6 +831,8 @@ export function App() {
               }}
               onConnectLan={async (host, port) => {
                 try {
+                  manualDisconnectRef.current = false;
+                  lastTargetRef.current = { mode: "lan", host, port };
                   await desktopApi.connectLanBridge(host, port);
                 } catch (err) {
                   setTransportError(String(err));
@@ -721,6 +870,7 @@ export function App() {
               connected={connected}
               threads={smsThreads}
               messagesByThread={messagesByThread}
+              {...(smsStatusNote ? { smsStatusNote } : {})}
               onRefreshThreads={() => sendMessage("sms.threads_req", {})}
               onLoadThread={(threadId) => sendMessage("sms.messages_req", { threadId })}
               onSendSms={(address, body) => sendMessage("sms.send_req", { address, body })}
@@ -749,9 +899,7 @@ export function App() {
                 sendMessage("files.rename_req", { path: entry.path, newName })
               }
               onDelete={(entry) => sendMessage("files.delete_req", { path: entry.path })}
-              onTransferAction={(transferId, action) =>
-                sendMessage("files.transfer_control", { transferId, action })
-              }
+              onTransferAction={handleTransferControl}
             />
           )}
 
@@ -759,7 +907,16 @@ export function App() {
             <GalleryPage
               connected={connected}
               items={mediaItems}
+              previewDataById={previewDataById}
               onRefreshGallery={() => sendMessage("media.gallery_req", { limit: 120 })}
+              onRequestPreview={(item) =>
+                sendMessage("media.preview_req", {
+                  mediaId: item.id,
+                  contentUri: item.contentUri,
+                  mediaType: item.mediaType,
+                  mimeType: item.mimeType,
+                })
+              }
               onDownloadMedia={(item) =>
                 handleDownloadFile({
                   id: item.id,

@@ -6,6 +6,7 @@ interface MessagesPageProps {
   connected: boolean;
   threads: SmsThread[];
   messagesByThread: Record<string, SmsMessage[]>;
+  smsStatusNote?: string;
   onRefreshThreads: () => void;
   onLoadThread: (threadId: string) => void;
   onSendSms: (address: string, body: string) => void;
@@ -15,6 +16,7 @@ export function MessagesPage({
   connected,
   threads,
   messagesByThread,
+  smsStatusNote,
   onRefreshThreads,
   onLoadThread,
   onSendSms,
@@ -113,6 +115,11 @@ export function MessagesPage({
           )}
         </div>
 
+        {smsStatusNote && (
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", padding: "6px 0" }}>
+            {smsStatusNote}
+          </div>
+        )}
         <form
           style={{ display: "flex", gap: 8, paddingTop: 10, borderTop: "1px solid var(--border-subtle)" }}
           onSubmit={(e) => {

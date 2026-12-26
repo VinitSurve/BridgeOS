@@ -209,7 +209,10 @@ describe("@bridgeos/worker", () => {
       privateKey: android.privateKey,
     });
     await signaling.webSocketMessage(androidWs as unknown as WebSocket, androidReg);
-    expect(JSON.parse(androidWs.sent.at(-1)!).type).toBe("registered");
+    const androidRegAck = JSON.parse(androidWs.sent.at(-1)!);
+    expect(androidRegAck.type).toBe("registered");
+    expect(androidRegAck.otherPeers).toContain("mac-1");
+    expect(JSON.parse(macWs.sent.at(-1)!).type).toBe("peer_online");
 
     // Valid WebRTC offer relay
     const offerRelay = await makeSignedMsg({

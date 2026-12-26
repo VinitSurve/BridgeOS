@@ -11,9 +11,10 @@ Route live cellular SIM call audio bidirectionally (Mac microphone → Android u
 2. **Android Cellular Audio Capture Restriction (`EX_SECURITY`)**:
    - Starting in Android 9/10 and enforced on Android 13, third-party unprivileged apps—even when granted `RECORD_AUDIO` and `ROLE_DIALER`—cannot open `MediaRecorder.AudioSource.VOICE_CALL`, `VOICE_UPLINK`, or `VOICE_DOWNLINK`. The platform requires privileged system signature permission `CAPTURE_AUDIO_OUTPUT`.
    - BridgeOS includes `ContactsSmsProvider.probeCellularCallAudioSupport()` which actively tests `AudioRecord(VOICE_CALL)` at runtime and reports the exact OS rejection to both Android and Mac UIs.
-3. **macOS Bluetooth HFP Hands-Free Limitation**:
-   - Standard Bluetooth cellular audio routing from phone → computer requires the computer to advertise the **Bluetooth Hands-Free Profile Hands-Free unit (HFP-HF)** role while the phone acts as Audio Gateway (HFP-AG).
-   - macOS does not provide a native public HFP-HF daemon (unlike Linux BlueZ + oFono). Standard macOS Bluetooth connections only act as HFP-AG toward Bluetooth headsets, not as an HFP-HF sink for an Android phone.
+3. **macOS Bluetooth HFP Hands-Free Limitation (Empirically Verified)**:
+   - Standard Bluetooth cellular audio routing from phone → computer requires the computer to advertise the **Bluetooth Hands-Free Profile Hands-Free unit (HFP-HF, `0x111E`)** role while the phone acts as Audio Gateway (HFP-AG, `0x111F`).
+   - Direct inspection of `/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/IOBluetooth.framework/Headers/` confirms Apple's public macOS SDK exposes only `Bluetooth.h`, `BluetoothAssignedNumbers.h`, `IOBluetooth.h`, `IOBluetoothTypes.h`, `IOBluetoothUserLib.h`, `IOBluetoothUtilities.h`, `OBEX.h`, and `OBEXBluetooth.h` — there is no public `IOBluetoothHandsFree*` API or CoreAudio HFP-HF virtual sink/source exposed to third-party macOS apps.
+   - Direct inspection of the Redmi 10 Prime (`adb shell dumpsys bluetooth_manager`) confirms `Enabled Profile Services: A2dpService, HeadsetService` with `HEADSET_CLIENT=-1` (the phone acts strictly as HFP-AG, not HF).
 
 ## Supported Experience Delivered
 

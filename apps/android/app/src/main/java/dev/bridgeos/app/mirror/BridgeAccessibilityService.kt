@@ -99,23 +99,22 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
             "key" -> {
                 val text = payload.optString("text", "")
-                if (text.isNotEmpty()) {
-                    val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    if (focused != null) {
-                        val existing = focused.text?.toString() ?: ""
-                        val args = Bundle().apply {
-                            putCharSequence(
-                                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                                existing + text,
-                            )
-                        }
-                        focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                val keyCode = payload.optInt("keyCode", 0)
+                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                val existing = focused.text?.toString() ?: ""
+                val updated = when {
+                    keyCode == 67 && existing.isNotEmpty() -> existing.dropLast(1)
+                    keyCode == 66 -> "$existing\n"
+                    text.isNotEmpty() -> existing + text
+                    else -> return false
                 }
+                val args = Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        updated,
+                    )
+                }
+                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             }
             else -> false
         }

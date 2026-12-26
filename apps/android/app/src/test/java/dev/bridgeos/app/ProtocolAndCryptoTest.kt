@@ -64,6 +64,17 @@ class ProtocolAndCryptoTest {
     }
 
     @Test
+    fun signalingRoomIdMatchesDeterministic32CharHexAcrossOrderings() {
+        val id1 = "mac-1234-uuid"
+        val id2 = "android-5678-uuid"
+        val r1 = CryptoUtils.sha256Hex(listOf(id1, id2).sorted().joinToString(":").toByteArray(Charsets.UTF_8)).take(32)
+        val r2 = CryptoUtils.sha256Hex(listOf(id2, id1).sorted().joinToString(":").toByteArray(Charsets.UTF_8)).take(32)
+        assertEquals(r1, r2)
+        assertEquals(32, r1.length)
+        assertTrue(r1.matches(Regex("^[a-f0-9]{32}$")))
+    }
+
+    @Test
     fun pathSanitizerBlocksTraversalAndControlChars() {
         assertEquals("/DCIM/Camera", PathSanitizer.sanitizeRemotePath("/DCIM/Camera"))
         assertEquals("/", PathSanitizer.sanitizeRemotePath("/"))

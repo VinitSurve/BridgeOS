@@ -40,6 +40,8 @@ export const MessageTypeSchema = z.enum([
   "files.transfer_control",
   "media.gallery_req",
   "media.gallery_res",
+  "media.preview_req",
+  "media.preview_res",
   // Notifications
   "notifications.snapshot",
   "notifications.event",

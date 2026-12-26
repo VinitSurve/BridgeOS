@@ -122,7 +122,25 @@ class RemoteMirrorManager(
                 override fun onIceCandidatesRemoved(p0: Array<out IceCandidate>?) {}
                 override fun onAddStream(p0: MediaStream?) {}
                 override fun onRemoveStream(p0: MediaStream?) {}
-                override fun onRenegotiationNeeded() {}
+                override fun onRenegotiationNeeded() {
+                    val pc = peerConnection ?: return
+                    pc.createOffer(
+                        object : SdpObserver {
+                            override fun onCreateSuccess(offer: SessionDescription?) {
+                                offer ?: return
+                                pc.setLocalDescription(simpleSdpObserver {}, offer)
+                                onSignalOutbound(
+                                    "rtc.offer",
+                                    JSONObject().apply { put("sdp", offer.description) },
+                                )
+                            }
+                            override fun onSetSuccess() {}
+                            override fun onCreateFailure(err: String?) {}
+                            override fun onSetFailure(err: String?) {}
+                        },
+                        MediaConstraints(),
+                    )
+                }
                 override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {}
             },
         )
@@ -154,6 +172,13 @@ class RemoteMirrorManager(
         )
     }
 
+    fun handleRemoteAnswer(sdp: String) {
+        val pc = peerConnection ?: return
+        if (pc.signalingState() == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+            pc.setRemoteDescription(simpleSdpObserver {}, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+        }
+    }
+
     fun addRemoteIceCandidate(candidateObj: JSONObject) {
         val sdp = candidateObj.optString("candidate", "")
         val sdpMid = candidateObj.optString("sdpMid", "0")
@@ -163,7 +188,13 @@ class RemoteMirrorManager(
         }
     }
 
-    fun startScreenCapture(projectionPermissionData: Intent, width: Int = 720, height: Int = 1600, fps: Int = 30) {
+    fun startScreenCapture(
+        projectionPermissionData: Intent,
+        width: Int = 720,
+        height: Int = 1600,
+        fps: Int = 30,
+        bitRateBps: Int = 4_000_000,
+    ) {
         ensureFactory()
         val f = factory ?: return
         val pc = peerConnection ?: return
@@ -181,9 +212,18 @@ class RemoteMirrorManager(
         surfaceHelper = SurfaceTextureHelper.create("BridgeCaptureThread", eglBase.eglBaseContext)
         videoSource = f.createVideoSource(true)
         screenCapturer?.initialize(surfaceHelper, context, videoSource?.capturerObserver)
-        screenCapturer?.startCapture(width, height, fps)
+        screenCapturer?.startCapture(width.coerceIn(480, 1920), height.coerceIn(480, 2400), fps.coerceIn(15, 60))
         videoTrack = f.createVideoTrack("BRIDGE_VIDEO", videoSource)
-        pc.addTrack(videoTrack, listOf("BRIDGE_STREAM"))
+        val sender = pc.addTrack(videoTrack, listOf("BRIDGE_STREAM"))
+        try {
+            val params = sender.parameters
+            for (enc in params.encodings) {
+                enc.maxBitrateBps = bitRateBps.coerceIn(500_000, 16_000_000)
+                enc.maxFramerate = fps.coerceIn(15, 60)
+            }
+            sender.parameters = params
+        } catch (_: Exception) {
+        }
         BridgeAccessibilityService.remoteSessionAuthorized = true
         onMirrorStateChanged(true, "Remote MediaProjection active (${width}x$height @ ${fps}fps)")
     }

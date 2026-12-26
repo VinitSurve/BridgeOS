@@ -130,6 +130,8 @@ class StorageMediaProvider(private val context: Context) {
 
     fun streamFileForDownload(
         remotePathOrUri: String,
+        startOffset: Long = 0L,
+        shouldContinue: () -> Boolean = { true },
         onChunk: (offset: Long, totalBytes: Long, dataB64: String) -> Unit,
     ): Pair<Long, String>? {
         val chunkSize = ProtocolConstants.MAX_FILE_CHUNK_BYTES
@@ -144,11 +146,14 @@ class StorageMediaProvider(private val context: Context) {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 val buf = ByteArray(chunkSize)
                 while (true) {
+                    if (!shouldContinue()) return null
                     val n = input.read(buf)
                     if (n <= 0) break
                     digest.update(buf, 0, n)
-                    val b64 = Base64.encodeToString(buf.copyOf(n), Base64.NO_WRAP)
-                    onChunk(offset, maxOf(total, offset + n), b64)
+                    if (offset + n > startOffset) {
+                        val b64 = Base64.encodeToString(buf.copyOf(n), Base64.NO_WRAP)
+                        onChunk(offset, maxOf(total, offset + n), b64)
+                    }
                     offset += n
                 }
             } ?: return null
@@ -163,16 +168,48 @@ class StorageMediaProvider(private val context: Context) {
         FileInputStream(target).use { fis ->
             val buf = ByteArray(chunkSize)
             while (true) {
+                if (!shouldContinue()) return null
                 val n = fis.read(buf)
                 if (n <= 0) break
                 digest.update(buf, 0, n)
-                val b64 = Base64.encodeToString(buf.copyOf(n), Base64.NO_WRAP)
-                onChunk(offset, total, b64)
+                if (offset + n > startOffset) {
+                    val b64 = Base64.encodeToString(buf.copyOf(n), Base64.NO_WRAP)
+                    onChunk(offset, total, b64)
+                }
                 offset += n
             }
         }
         val sha = digest.digest().joinToString("") { "%02x".format(it) }
         return total to sha
+    }
+
+    fun loadPreviewDataB64(contentUriStr: String, mediaType: String): Pair<String, String>? {
+        return try {
+            val uri = Uri.parse(contentUriStr)
+            if (mediaType == "video") {
+                val pfd = context.contentResolver.openAssetFileDescriptor(uri, "r") ?: return null
+                val len = pfd.length
+                pfd.close()
+                // Stream video preview directly up to 6 MB inline; larger videos use Download Original
+                if (len in 1..6_000_000L) {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                    val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+                    return Base64.encodeToString(bytes, Base64.NO_WRAP) to mime
+                }
+                return null
+            }
+            val bmp: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.contentResolver.loadThumbnail(uri, Size(1280, 1280), null)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+            }
+            val stream = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+            Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP) to "image/jpeg"
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun queryMediaGallery(limit: Int = 100): JSONArray {

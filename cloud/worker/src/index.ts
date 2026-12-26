@@ -232,12 +232,32 @@ export class BridgeSignalingDO extends DurableObject<Env> {
       };
       ws.serializeAttachment(attachment);
       await this.scheduleCleanupAlarm();
+      const otherPeers: string[] = [];
+      for (const sock of this.ctx.getWebSockets()) {
+        if (sock === ws) continue;
+        const att = sock.deserializeAttachment() as WsAttachment | null;
+        if (att?.deviceId && att.deviceId !== msg.senderId) {
+          otherPeers.push(att.deviceId);
+          try {
+            sock.send(
+              JSON.stringify({
+                type: "peer_online",
+                deviceId: msg.senderId,
+                timestamp: now,
+              }),
+            );
+          } catch {
+            // ignore dead socket
+          }
+        }
+      }
       ws.send(
         JSON.stringify({
           type: "registered",
           deviceId: msg.senderId,
           expiresAt,
           protocolVersion: PROTOCOL_VERSION,
+          otherPeers,
         }),
       );
       return;
@@ -276,6 +296,7 @@ export class BridgeSignalingDO extends DurableObject<Env> {
       }
       // Strictly allow only WebRTC signaling & auth handshake relay payloads; no content storage
       const allowedKinds = new Set([
+        "rtc.ready",
         "rtc.offer",
         "rtc.answer",
         "rtc.ice_candidate",

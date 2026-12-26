@@ -47,6 +47,39 @@ pub struct PairingQrOffer {
     pub signature_b64: String,
 }
 
+fn canonical_json_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(canonical_json_value).collect();
+            format!("[{}]", items.join(","))
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .filter_map(|k| {
+                    let v = &map[k];
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(format!(
+                            "{}:{}",
+                            serde_json::to_string(k).unwrap_or_default(),
+                            canonical_json_value(v)
+                        ))
+                    }
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
 #[tauri::command]
 async fn get_desktop_identity(state: State<'_, AppState>) -> Result<DeviceIdentity, String> {
     Ok(state.identity_mgr.lock().await.identity.clone())
@@ -86,19 +119,19 @@ async fn generate_pairing_qr(
         });
     }
 
-    let sig_input = serde_json::json!({
-        "v": 1,
+    let sig_map = serde_json::json!({
+        "challengeNonce": challenge_nonce,
         "deviceId": id.device_id,
         "deviceName": id.device_name,
-        "platform": id.platform,
-        "publicKeySpkiB64": id.public_key_spki_b64,
         "ephemeralPubKeyB64": ephemeral_pub_key_b64,
-        "challengeNonce": challenge_nonce,
         "expiresAt": expires_at,
         "lanEndpoints": lan_endpoints,
+        "platform": id.platform,
+        "publicKeySpkiB64": id.public_key_spki_b64,
         "signalingUrl": signaling_url,
-    })
-    .to_string();
+        "v": 1,
+    });
+    let sig_input = canonical_json_value(&sig_map);
 
     let signature_b64 = mgr.sign_bytes(sig_input.as_bytes());
     mgr.append_audit(AuditLogEntry {

@@ -322,14 +322,18 @@ export function FilesPage({
 interface GalleryPageProps {
   connected: boolean;
   items: MediaItem[];
+  previewDataById: Record<string, { dataUrl: string; mimeType: string }>;
   onRefreshGallery: () => void;
+  onRequestPreview: (item: MediaItem) => void;
   onDownloadMedia: (item: MediaItem) => void;
 }
 
 export function GalleryPage({
   connected,
   items,
+  previewDataById,
   onRefreshGallery,
+  onRequestPreview,
   onDownloadMedia,
 }: GalleryPageProps) {
   const [filterKind, setFilterKind] = useState<"all" | "image" | "video">("all");
@@ -395,15 +399,25 @@ export function GalleryPage({
 
       {selected && (
         <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
-            {selected.thumbnailB64 && (
+          <div style={{ display: "flex", gap: 14, alignItems: "center", width: "100%" }}>
+            {previewDataById[selected.id]?.mimeType.startsWith("video/") ? (
+              <video
+                src={previewDataById[selected.id]!.dataUrl}
+                controls
+                autoPlay
+                style={{ maxHeight: 260, maxWidth: 420, borderRadius: 10, background: "#000" }}
+              />
+            ) : (previewDataById[selected.id]?.dataUrl || selected.thumbnailB64) && (
               <img
-                src={`data:image/jpeg;base64,${selected.thumbnailB64}`}
+                src={
+                  previewDataById[selected.id]?.dataUrl ??
+                  `data:image/jpeg;base64,${selected.thumbnailB64}`
+                }
                 alt={selected.name}
-                style={{ maxHeight: 160, borderRadius: 10 }}
+                style={{ maxHeight: 240, maxWidth: 360, borderRadius: 10, objectFit: "contain" }}
               />
             )}
-            <div>
+            <div style={{ flex: 1 }}>
               <div style={{ fontWeight: 700, fontSize: 15 }}>{selected.name}</div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
                 {selected.albumName} · {selected.width}×{selected.height} ·{" "}
@@ -411,6 +425,9 @@ export function GalleryPage({
                 {selected.durationMs ? ` · ${Math.round(selected.durationMs / 1000)}s` : ""}
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                <button type="button" className="btn" onClick={() => onRequestPreview(selected)}>
+                  Load {selected.mediaType === "video" ? "Video Stream" : "Full Preview"}
+                </button>
                 <button type="button" className="btn btn-primary" onClick={() => onDownloadMedia(selected)}>
                   <Download size={14} /> Download Original to Mac
                 </button>
@@ -435,7 +452,10 @@ export function GalleryPage({
               type="button"
               className="card"
               style={{ padding: 8, textAlign: "left", cursor: "pointer" }}
-              onClick={() => setSelected(item)}
+              onClick={() => {
+                setSelected(item);
+                onRequestPreview(item);
+              }}
             >
               <div
                 style={{

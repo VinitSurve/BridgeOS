@@ -84,8 +84,10 @@ export interface BridgeSettings {
   autoReconnect: boolean;
 }
 
+export const DEFAULT_SIGNALING_URL = "https://bridgeos-signaling.survevinit56.workers.dev";
+
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
-  signalingUrl: "",
+  signalingUrl: DEFAULT_SIGNALING_URL,
   customTurnUrls: "",
   customTurnUsername: "",
   customTurnCredential: "",
@@ -94,6 +96,12 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   appearance: "system",
   autoReconnect: true,
 };
+
+export async function computeSignalingRoomId(deviceIdA: string, deviceIdB: string): Promise<string> {
+  const joined = [deviceIdA, deviceIdB].sort().join(":");
+  const digest = await sha256Hex(joined);
+  return digest.slice(0, 32);
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -219,19 +227,14 @@ export class RemoteWebRtcController {
 
     this.signalWs.onopen = async () => {
       await this.sendSignal("register", { role: "desktop" }, true);
-      if (this.pc) {
-        this.pc.addTransceiver("video", { direction: "recvonly" });
-        this.pc.addTransceiver("audio", { direction: "sendrecv" });
-        const offer = await this.pc.createOffer();
-        await this.pc.setLocalDescription(offer);
-        await this.sendSignal("relay", { kind: "rtc.offer", sdp: offer.sdp });
-      }
     };
 
     this.signalWs.onmessage = async (ev) => {
       try {
         const msg = JSON.parse(String(ev.data)) as {
           type: string;
+          otherPeers?: string[];
+          deviceId?: string;
           payload?: { kind?: string; sdp?: string; candidate?: RTCIceCandidateInit };
           code?: string;
         };
@@ -239,9 +242,23 @@ export class RemoteWebRtcController {
           this.onStateChange("disconnected", `Signaling error: ${msg.code ?? "unknown"}`);
           return;
         }
+        if (msg.type === "registered") {
+          if (Array.isArray(msg.otherPeers) && msg.otherPeers.includes(this.targetDeviceId)) {
+            await this.createAndSendOffer();
+          }
+          return;
+        }
+        if (msg.type === "peer_online" && msg.deviceId === this.targetDeviceId) {
+          await this.createAndSendOffer();
+          return;
+        }
         if (msg.type === "relayed" && msg.payload && this.pc) {
-          if (msg.payload.kind === "rtc.answer" && msg.payload.sdp) {
-            await this.pc.setRemoteDescription({ type: "answer", sdp: msg.payload.sdp });
+          if (msg.payload.kind === "rtc.ready") {
+            await this.createAndSendOffer();
+          } else if (msg.payload.kind === "rtc.answer" && msg.payload.sdp) {
+            if (this.pc.signalingState === "have-local-offer") {
+              await this.pc.setRemoteDescription({ type: "answer", sdp: msg.payload.sdp });
+            }
           } else if (msg.payload.kind === "rtc.offer" && msg.payload.sdp) {
             await this.pc.setRemoteDescription({ type: "offer", sdp: msg.payload.sdp });
             const answer = await this.pc.createAnswer();
@@ -259,6 +276,17 @@ export class RemoteWebRtcController {
     this.signalWs.onerror = () => {
       this.onStateChange("disconnected", "Signaling WebSocket connection failed");
     };
+  }
+
+  private async createAndSendOffer(): Promise<void> {
+    if (!this.pc) return;
+    if (this.pc.getTransceivers().length === 0) {
+      this.pc.addTransceiver("video", { direction: "recvonly" });
+      this.pc.addTransceiver("audio", { direction: "sendrecv" });
+    }
+    const offer = await this.pc.createOffer();
+    await this.pc.setLocalDescription(offer);
+    await this.sendSignal("relay", { kind: "rtc.offer", sdp: offer.sdp });
   }
 
   private wireDataChannel(dc: RTCDataChannel): void {
