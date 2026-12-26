@@ -38,11 +38,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -149,8 +152,15 @@ fun BridgeAndroidApp(
     val runtimeState by service?.state?.collectAsState()
         ?: remember { mutableStateOf(BridgeRuntimeState()) }
     val crypto = remember(activity) { CryptoManager(activity) }
-    val identity = remember(crypto) { crypto.getOrCreateIdentity() }
-    var pairedMacs by remember { mutableStateOf(crypto.listPairedMacs()) }
+    var identity by remember { mutableStateOf<dev.bridgeos.app.crypto.AndroidDeviceIdentity?>(null) }
+    var pairedMacs by remember { mutableStateOf<List<dev.bridgeos.app.crypto.PairedMacRecord>>(emptyList()) }
+    LaunchedEffect(crypto) {
+        val loaded = withContext(Dispatchers.IO) {
+            crypto.getOrCreateIdentity() to crypto.listPairedMacs()
+        }
+        identity = loaded.first
+        pairedMacs = loaded.second
+    }
     var manualQrInput by remember { mutableStateOf("") }
     var pairingFeedback by remember { mutableStateOf("") }
     var workerUrlInput by remember { mutableStateOf("https://bridgeos-signaling.survevinit56.workers.dev") }
@@ -195,7 +205,7 @@ fun BridgeAndroidApp(
                 Text("Status: ${runtimeState.activeTransport.uppercase()} — ${runtimeState.lastStatusNote}")
                 Text("LAN IP: ${runtimeState.lanIp ?: "Unavailable"} · WS Port: ${BridgeServerService.WS_PORT}")
                 Text(
-                    "Fingerprint: ${identity.fingerprint}",
+                    "Fingerprint: ${identity?.fingerprint ?: "Loading..."}",
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                 )

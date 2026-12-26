@@ -115,7 +115,7 @@ async fn generate_pairing_qr(
     if let Ok(ip) = local_ip_address::local_ip() {
         lan_endpoints.push(LanEndpoint {
             host: ip.to_string(),
-            port: 27184,
+            port: 28184,
         });
     }
 
@@ -389,6 +389,16 @@ fn get_default_downloads_dir() -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("[BridgeOS panic] {info}\n");
+        eprintln!("{msg}");
+        if let Some(dir) = dirs::data_dir() {
+            let log_dir = dir.join("dev.bridgeos.desktop");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let _ = std::fs::write(log_dir.join("last_panic.log"), msg);
+        }
+    }));
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

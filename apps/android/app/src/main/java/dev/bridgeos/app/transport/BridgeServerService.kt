@@ -72,8 +72,8 @@ class BridgeServerService : Service() {
     companion object {
         const val CHANNEL_ID = "bridgeos_service"
         const val NOTIFICATION_ID = 1001
-        const val WS_PORT = 27183
-        const val UDP_DISCOVERY_PORT = 27185
+        const val WS_PORT = 28183
+        const val UDP_DISCOVERY_PORT = 28185
         const val ACTION_STOP = "dev.bridgeos.app.STOP_BRIDGE"
     }
 
@@ -288,7 +288,7 @@ class BridgeServerService : Service() {
                 )
                 val firstEndpoint = if (endpoints.length() > 0) endpoints.getJSONObject(0) else null
                 val host = firstEndpoint?.optString("host") ?: "127.0.0.1"
-                val port = firstEndpoint?.optInt("port", 27184) ?: 27184
+                val port = firstEndpoint?.optInt("port", 28184) ?: 28184
 
                 crypto.upsertPairedMac(
                     PairedMacRecord(
@@ -320,8 +320,8 @@ class BridgeServerService : Service() {
                     },
                 )
 
-                // Connect to Mac pairing port (try LAN IP, and fallback to USB reverse 127.0.0.1:27184)
-                val targetUrls = listOf("ws://$host:$port", "ws://127.0.0.1:27184")
+                // Connect to Mac pairing port (try LAN IP, and fallback to USB reverse 127.0.0.1:28184)
+                val targetUrls = listOf("ws://$host:$port", "ws://127.0.0.1:28184")
                 var sent = false
                 for (url in targetUrls) {
                     if (sendOneShotPairingMessage(url, acceptMsg)) {

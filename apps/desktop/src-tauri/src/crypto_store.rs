@@ -134,9 +134,9 @@ impl IdentityManager {
     }
 
     fn load_or_generate_signing_key(fallback_path: &PathBuf) -> Result<SigningKey, String> {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-            if let Ok(b64) = entry.get_password() {
-                if let Ok(der) = B64.decode(b64.trim()) {
+        if fallback_path.exists() {
+            if let Ok(raw) = fs::read_to_string(fallback_path) {
+                if let Ok(der) = B64.decode(raw.trim()) {
                     if let Ok(sk) = SigningKey::from_pkcs8_der(&der) {
                         return Ok(sk);
                     }
@@ -144,9 +144,9 @@ impl IdentityManager {
             }
         }
 
-        if fallback_path.exists() {
-            if let Ok(raw) = fs::read_to_string(fallback_path) {
-                if let Ok(der) = B64.decode(raw.trim()) {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            if let Ok(b64) = entry.get_password() {
+                if let Ok(der) = B64.decode(b64.trim()) {
                     if let Ok(sk) = SigningKey::from_pkcs8_der(&der) {
                         return Ok(sk);
                     }
@@ -168,6 +168,11 @@ impl IdentityManager {
         }
         if !stored_in_keychain {
             fs::write(fallback_path, &b64).map_err(|e| format!("save fallback key: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(fallback_path, fs::Permissions::from_mode(0o600));
+            }
         }
         let _ = LineEnding::LF;
         Ok(sk)

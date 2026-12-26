@@ -130,7 +130,7 @@ impl TransportManager {
 
     pub async fn connect_usb(&self, app: AppHandle, adb_bin: &str, serial: &str) -> Result<TransportStatus, String> {
         let forward = std::process::Command::new(adb_bin)
-            .args(["-s", serial, "forward", "tcp:27183", "tcp:27183"])
+            .args(["-s", serial, "forward", "tcp:28183", "tcp:28183"])
             .output()
             .map_err(|e| format!("adb forward failed: {e}"))?;
         if !forward.status.success() {
@@ -139,12 +139,12 @@ impl TransportManager {
                 String::from_utf8_lossy(&forward.stderr)
             ));
         }
-        // Also reverse-forward desktop pairing/callback port 27184 so phone can reach desktop on USB
+        // Also reverse-forward desktop pairing/callback port 28184 so phone can reach desktop on USB
         let _ = std::process::Command::new(adb_bin)
-            .args(["-s", serial, "reverse", "tcp:27184", "tcp:27184"])
+            .args(["-s", serial, "reverse", "tcp:28184", "tcp:28184"])
             .output();
 
-        self.connect_websocket(app, "ws://127.0.0.1:27183/bridge", "usb".to_string())
+        self.connect_websocket(app, "ws://127.0.0.1:28183/bridge", "usb".to_string())
             .await
     }
 
@@ -181,7 +181,7 @@ impl TransportManager {
         let tx_ref = Arc::clone(&self.tx);
         let app_clone = app.clone();
 
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             loop {
                 tokio::select! {
                     Some(outbound) = rx.recv() => {
@@ -224,15 +224,15 @@ impl TransportManager {
     pub fn start_local_pairing_server(&self, app: AppHandle) {
         let tx_ref = Arc::clone(&self.tx);
         let status_ref = Arc::clone(&self.status);
-        tokio::spawn(async move {
-            let Ok(listener) = TcpListener::bind("0.0.0.0:27184").await else {
+        tauri::async_runtime::spawn(async move {
+            let Ok(listener) = TcpListener::bind("0.0.0.0:28184").await else {
                 return;
             };
             while let Ok((stream, addr)) = listener.accept().await {
                 let app_c = app.clone();
                 let tx_c = Arc::clone(&tx_ref);
                 let status_c = Arc::clone(&status_ref);
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     if let Ok(ws) = accept_async(stream).await {
                         let (mut write, mut read) = ws.split();
                         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -271,8 +271,8 @@ impl TransportManager {
 
     pub fn start_lan_discovery_listener(&self, app: AppHandle) {
         let discovered = Arc::clone(&self.discovered_lan);
-        tokio::spawn(async move {
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:27185").await else {
+        tauri::async_runtime::spawn(async move {
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:28185").await else {
                 return;
             };
             let _ = sock.set_broadcast(true);

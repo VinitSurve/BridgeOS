@@ -14,17 +14,17 @@ fi
 echo "==> Target Android Device: $SERIAL"
 adb -s "$SERIAL" shell "getprop ro.product.model; getprop ro.build.version.release; getprop ro.miui.ui.version.name"
 
-echo "==> Installing debug APK on $SERIAL (tap 'Install' on phone if MIUI prompts)..."
-adb -s "$SERIAL" install -r "$ROOT_DIR/apps/android/app/build/outputs/apk/debug/app-debug.apk"
-
 echo "==> Running Android instrumentation tests on real hardware..."
 (cd "$ROOT_DIR/apps/android" && ./gradlew connectedDebugAndroidTest)
 
-echo "==> Launching BridgeOS Android app & verifying ADB forward tunnel (:27183)..."
+echo "==> Installing debug APK on $SERIAL (tap 'Install' on phone if MIUI prompts)..."
+adb -s "$SERIAL" install -r "$ROOT_DIR/apps/android/app/build/outputs/apk/debug/app-debug.apk"
+
+echo "==> Launching BridgeOS Android app & verifying ADB forward tunnel (:28183)..."
 adb -s "$SERIAL" shell am start -n dev.bridgeos.app/.ui.MainActivity
 sleep 3
-adb -s "$SERIAL" forward tcp:27183 tcp:27183
-adb -s "$SERIAL" reverse tcp:27184 tcp:27184
+adb -s "$SERIAL" forward tcp:28183 tcp:28183
+adb -s "$SERIAL" reverse tcp:28184 tcp:28184
 
 echo "==> Probing live scrcpy 5.2 video+audio capture..."
 scrcpy --serial "$SERIAL" --no-window --max-size=720 --max-fps=30 --record=/tmp/bridgeos_hw_probe.mp4 --time-limit=2

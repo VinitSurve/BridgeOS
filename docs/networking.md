@@ -2,8 +2,8 @@
 
 ## Connection Priority
 
-1. **USB (`adb forward tcp:27183 tcp:27183`)**: Loopback WebSocket tunnel over USB. Requires USB Debugging enabled on Android; never exposes ADB to the network.
-2. **LAN (`ws://<phone-ip>:27183/bridge`)**: Direct Wi-Fi WebSocket + UDP broadcast discovery (`:27185`).
+1. **USB (`adb forward tcp:28183 tcp:28183`)**: Loopback WebSocket tunnel over USB. Requires USB Debugging enabled on Android; never exposes ADB to the network.
+2. **LAN (`ws://<phone-ip>:28183/bridge`)**: Direct Wi-Fi WebSocket + UDP broadcast discovery (`:28185`).
 3. **Remote WebRTC (`wss://<worker>/rooms/<roomId>/ws`)**: Cross-network discovery & ICE negotiation via Cloudflare Worker + SQLite Durable Objects.
 
 ## Cloudflare Free-Tier Verification & Cost Constraint

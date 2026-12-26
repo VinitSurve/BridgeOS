@@ -6,8 +6,10 @@ import dev.bridgeos.app.comms.ContactsSmsProvider
 import dev.bridgeos.app.crypto.CryptoManager
 import dev.bridgeos.app.crypto.CryptoUtils
 import dev.bridgeos.app.protocol.ProtocolCodec
+import dev.bridgeos.app.storage.StorageMediaProvider
 import org.json.JSONObject
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,7 +36,6 @@ class RealDeviceIntegrationTest {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val comms = ContactsSmsProvider(ctx)
         val probe = comms.probeCellularCallAudioSupport()
-        // Must return a truthful non-empty diagnostic note without crashing
         assertTrue(probe.note.isNotEmpty())
         android.util.Log.i("BridgeOSHardwareTest", "CellularAudioProbe supported=${probe.supported} note=${probe.note}")
     }
@@ -56,5 +57,13 @@ class RealDeviceIntegrationTest {
         obj.remove("signatureB64")
         val canonical = CryptoUtils.canonicalJson(obj)
         assertTrue(crypto.verifySignature(id.publicKeySpkiB64, canonical.toByteArray(Charsets.UTF_8), sig))
+    }
+
+    @Test
+    fun storageProviderListsRootDirectorySafely() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = StorageMediaProvider(ctx)
+        val res = storage.listDirectory("/")
+        assertNotNull(res.optJSONArray("entries"))
     }
 }

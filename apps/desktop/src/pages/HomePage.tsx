@@ -65,7 +65,7 @@ export function HomePage({
 }: HomePageProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [manualHost, setManualHost] = useState<string>("");
-  const [manualPort, setManualPort] = useState<string>("27183");
+  const [manualPort, setManualPort] = useState<string>("28183");
 
   useEffect(() => {
     if (!pairingOffer) {
@@ -297,7 +297,7 @@ export function HomePage({
                 type="button"
                 className="btn"
                 disabled={!manualHost.trim()}
-                onClick={() => onConnectLan(manualHost.trim(), Number(manualPort) || 27183)}
+                onClick={() => onConnectLan(manualHost.trim(), Number(manualPort) || 28183)}
               >
                 Join
               </button>
