@@ -1,0 +1,11 @@
+packages:
+  - "packages/*"
+  - "cloud/*"
+  - "apps/desktop"
+
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - workerd
+
+strictDepBuilds: false

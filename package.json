@@ -1,0 +1,25 @@
+{
+  "name": "bridgeos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Your Android phone. Your Mac. One connected experience.",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@12.9.1",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' build && pnpm --filter @bridgeos/worker build && pnpm --filter @bridgeos/desktop build",
+    "test": "pnpm -r --filter './packages/*' test && pnpm --filter @bridgeos/worker test && pnpm --filter @bridgeos/desktop test",
+    "typecheck": "pnpm -r --filter './packages/*' typecheck && pnpm --filter @bridgeos/worker typecheck && pnpm --filter @bridgeos/desktop typecheck",
+    "lint": "pnpm -r --filter './packages/*' lint && pnpm --filter @bridgeos/worker lint && pnpm --filter @bridgeos/desktop lint",
+    "format": "prettier --write \"packages/**/*.{ts,tsx,json,md}\" \"cloud/**/*.{ts,json,md}\" \"apps/desktop/src/**/*.{ts,tsx,css}\" \"docs/**/*.md\"",
+    "format:check": "prettier --check \"packages/**/*.{ts,tsx,json,md}\" \"cloud/**/*.{ts,json,md}\" \"apps/desktop/src/**/*.{ts,tsx,css}\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

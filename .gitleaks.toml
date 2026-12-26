@@ -1,0 +1,11 @@
+title = "BridgeOS Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow test vectors and documentation placeholders"
+paths = [
+  '''packages/crypto/tests/.*''',
+  '''docs/.*'''
+]
