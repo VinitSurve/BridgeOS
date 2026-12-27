@@ -1308,6 +1308,33 @@ export function App() {
     setScrcpyStatus(st);
   }, []);
 
+  useEffect(() => {
+    const tabMap: Record<string, NavTab> = {
+      "1": "home",
+      "2": "mirror",
+      "3": "clipboard",
+      "4": "notifications",
+      "5": "phone",
+      "6": "calls",
+      "7": "messages",
+      "8": "files",
+      "9": "gallery",
+      ",": "settings",
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const next = tabMap[e.key];
+      if (next) {
+        e.preventDefault();
+        setActiveTab(next);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -1328,28 +1355,26 @@ export function App() {
         <audio ref={voipAudioElRef} autoPlay style={{ display: "none" }} />
 
         {activeCall && activeCall.state !== "idle" && activeCall.state !== "disconnected" && (
-          <div
-            className="remote-banner"
-            style={{
-              background:
-                activeCall.state === "ringing_incoming"
-                  ? "linear-gradient(90deg, rgba(16,185,129,0.22), rgba(59,130,246,0.18))"
-                  : "rgba(59,130,246,0.15)",
-              borderColor: "var(--accent)",
-            }}
-          >
-            <span>
-              ● {activeCall.state === "ringing_incoming" ? "Incoming SIM Call" : `Call ${activeCall.state.toUpperCase()}`}
-              {" · "}
-              <strong>{activeCall.contactName || activeCall.number || "Unknown"}</strong>
-              {activeCall.contactName && activeCall.number ? ` (${activeCall.number})` : ""}
-            </span>
+          <div className="continuity-call-banner">
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span
+                className={`status-dot ${activeCall.state === "ringing_incoming" ? "amber" : "green"}`}
+              />
+              <span>
+                {activeCall.state === "ringing_incoming"
+                  ? "Incoming Cellular Call"
+                  : `Call ${activeCall.state.toUpperCase()}`}
+                {" · "}
+                <strong>{activeCall.contactName || activeCall.number || "Unknown"}</strong>
+                {activeCall.contactName && activeCall.number ? ` (${activeCall.number})` : ""}
+              </span>
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
               {activeCall.state === "ringing_incoming" ? (
                 <>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="btn btn-green"
                     onClick={() => sendMessage("calls.action_req", { type: "answer" })}
                   >
                     Answer
@@ -1382,12 +1407,13 @@ export function App() {
 
         {(remoteControlActive || scrcpyStatus?.running) && (
           <div className="remote-banner">
-            <span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <span className="status-dot green" />
               {scrcpyStatus?.running
                 ? decodedMetrics?.hasFirstFrame
-                  ? `● Embedded USB Mirror Live · ${decodedMetrics.width}×${decodedMetrics.height} @ ${decodedMetrics.renderedFps} FPS`
-                  : `● Starting Embedded Mirror (PID ${scrcpyStatus.pid ?? "N/A"}) · decoding first frame…`
-                : "● Remote Screen Control Active (WebRTC MediaProjection)"}
+                  ? `iPhone-Style Mirror Live · ${decodedMetrics.width}×${decodedMetrics.height} @ ${decodedMetrics.renderedFps} FPS`
+                  : `Starting Mirror Session (PID ${scrcpyStatus.pid ?? "N/A"}) · decoding first frame…`
+                : "Remote Screen Mirroring Active (WebRTC MediaProjection)"}
             </span>
             <button type="button" className="btn btn-danger" onClick={handleEmergencyDisconnect}>
               Stop Now
@@ -1396,13 +1422,14 @@ export function App() {
         )}
 
         <header className="topbar">
-          <div style={{ fontWeight: 700, fontSize: 15, textTransform: "capitalize" }}>
+          <div className="topbar-title">
             {activeTab === "mirror" ? "Screen Mirror" : activeTab}
           </div>
           <div className="topbar-actions">
             {telemetry && (
               <span className="pill">
-                {telemetry.batteryPercent}% {telemetry.isCharging ? "⚡" : ""}
+                <span className={`status-dot ${telemetry.batteryPercent > 20 ? "green" : "amber"}`} />
+                {telemetry.batteryPercent}%{telemetry.isCharging ? " ⚡" : ""}
               </span>
             )}
             {adbDevices.some((d) => d.state === "device") && (
@@ -1416,11 +1443,12 @@ export function App() {
               </span>
             )}
             <span className={`pill ${connected ? "ok" : "warn"}`}>
+              <span className={`status-dot ${connected ? "green" : "amber"}`} />
               {connected
-                ? `BridgeOS Auth · ${transportMode}`
+                ? `Connected · ${transportMode.toUpperCase()}`
                 : transportMode !== "disconnected"
-                  ? `Transport Open (${transportMode}) · ${authFailureCode ?? authState}`
-                  : "BridgeOS Session: Offline"}
+                  ? `${transportMode.toUpperCase()} · ${authFailureCode ?? authState}`
+                  : "Offline"}
             </span>
           </div>
         </header>

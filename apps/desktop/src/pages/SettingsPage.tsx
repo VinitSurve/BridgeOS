@@ -1,4 +1,5 @@
-import { ShieldCheck, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { Globe, KeyRound, Settings2, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import type { AuditLogEntry, DeviceIdentity, PairedDeviceRecord } from "@bridgeos/shared-types";
 import type { BridgeSettings } from "../services/bridgeClient";
 
@@ -11,6 +12,20 @@ interface SettingsPageProps {
   onRevokeDevice: (deviceId: string) => void;
 }
 
+type SettingsCategory = "general" | "network" | "devices" | "security";
+
+const CATEGORIES: Array<{
+  id: SettingsCategory;
+  label: string;
+  color: string;
+  icon: typeof Settings2;
+}> = [
+  { id: "general", label: "General", color: "var(--apple-gray)", icon: Settings2 },
+  { id: "network", label: "Network & Relay", color: "var(--apple-blue)", icon: Globe },
+  { id: "devices", label: "Paired Devices", color: "var(--apple-green)", icon: Smartphone },
+  { id: "security", label: "Security & Audit", color: "var(--apple-indigo)", icon: ShieldCheck },
+];
+
 export function SettingsPage({
   identity,
   settings,
@@ -19,181 +34,266 @@ export function SettingsPage({
   onUpdateSettings,
   onRevokeDevice,
 }: SettingsPageProps) {
+  const [category, setCategory] = useState<SettingsCategory>("general");
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="card">
-        <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 10 }}>
-          Appearance & Behavior
-        </div>
-        <div className="grid-2">
-          <div>
-            <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>Theme</div>
-            <select
-              className="input"
-              value={settings.appearance}
-              onChange={(e) =>
-                onUpdateSettings({
-                  ...settings,
-                  appearance: e.target.value as BridgeSettings["appearance"],
-                })
-              }
+    <div style={{ display: "grid", gridTemplateColumns: "204px 1fr", gap: 18, alignItems: "start" }}>
+      {/* System Settings Left Category Rail */}
+      <div className="apple-group" style={{ padding: 6 }}>
+        {CATEGORIES.map((cat) => {
+          const Icon = cat.icon;
+          const active = category === cat.id;
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setCategory(cat.id)}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                gap: 9,
+                padding: "7px 9px",
+                borderRadius: 7,
+                border: "none",
+                background: active ? "var(--apple-blue)" : "transparent",
+                color: active ? "#ffffff" : "var(--text-primary)",
+                fontSize: 13,
+                fontWeight: active ? 600 : 500,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textAlign: "left",
+              }}
             >
-              <option value="system">Follow macOS System</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-            </select>
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 8 }}>
-            <label style={{ fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                type="checkbox"
-                checked={settings.autoReconnect}
-                onChange={(e) => onUpdateSettings({ ...settings, autoReconnect: e.target.checked })}
-              />
-              Auto-reconnect on network switch or Mac wake
-            </label>
-            <label style={{ fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                type="checkbox"
-                checked={settings.notificationsEnabled}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, notificationsEnabled: e.target.checked })
-                }
-              />
-              Forward Android notifications to macOS Notification Center
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 4 }}>
-          Remote Networking (Cloudflare Workers + Optional TURN)
-        </div>
-        <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
-          Default mode uses free public STUN + your free-tier Cloudflare Worker Durable Object for signaling only.
-          Add a self-hosted coturn or custom TURN relay below only if symmetric NAT blocks direct WebRTC.
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div>
-            <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>
-              Cloudflare Worker Signaling URL
-            </div>
-            <input
-              className="input"
-              placeholder="https://bridgeos-signaling.<your-subdomain>.workers.dev"
-              value={settings.signalingUrl}
-              onChange={(e) => onUpdateSettings({ ...settings, signalingUrl: e.target.value })}
-            />
-          </div>
-          <div className="grid-3">
-            <div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>
-                Optional Custom TURN URLs
-              </div>
-              <input
-                className="input"
-                placeholder="turn:turn.example.org:3478"
-                value={settings.customTurnUrls}
-                onChange={(e) => onUpdateSettings({ ...settings, customTurnUrls: e.target.value })}
-              />
-            </div>
-            <div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>
-                TURN Username
-              </div>
-              <input
-                className="input"
-                value={settings.customTurnUsername}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, customTurnUsername: e.target.value })
-                }
-              />
-            </div>
-            <div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 4 }}>
-                TURN Credential
-              </div>
-              <input
-                type="password"
-                className="input"
-                value={settings.customTurnCredential}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, customTurnCredential: e.target.value })
-                }
-              />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 15, marginBottom: 10 }}>
-          <ShieldCheck size={18} color="var(--accent)" /> Mac Cryptographic Identity (macOS Keychain)
-        </div>
-        <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          <div>Device ID: {identity?.deviceId ?? "—"}</div>
-          <div>Fingerprint: {identity?.fingerprint ?? "—"}</div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 10 }}>
-          Paired Android Devices ({pairedDevices.length})
-        </div>
-        {pairedDevices.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>No devices paired yet.</div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {pairedDevices.map((dev) => (
-              <div
-                key={dev.deviceId}
+              <span
                 style={{
-                  display: "flex",
-                  justifyContent: "space-between",
+                  width: 22,
+                  height: 22,
+                  borderRadius: 5,
+                  background: active ? "rgba(255,255,255,0.22)" : cat.color,
+                  color: "#ffffff",
+                  display: "inline-flex",
                   alignItems: "center",
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  background: "var(--bg-elevated)",
+                  justifyContent: "center",
+                  flexShrink: 0,
                 }}
               >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>
-                    {dev.deviceName} ({dev.model}) {dev.revoked && <span className="pill err">Revoked</span>}
-                  </div>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {dev.fingerprint}
-                  </div>
-                </div>
-                {!dev.revoked && (
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    onClick={() => onRevokeDevice(dev.deviceId)}
-                  >
-                    <Trash2 size={13} /> Revoke Trust
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+                <Icon size={13} />
+              </span>
+              <span>{cat.label}</span>
+            </button>
+          );
+        })}
       </div>
 
-      <div className="card">
-        <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 10 }}>
-          Security Audit Log ({auditLogs.length})
-        </div>
-        <div style={{ maxHeight: 240, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
-          {auditLogs.map((l) => (
-            <div key={l.id} style={{ fontSize: 12, padding: "4px 0", borderBottom: "1px solid var(--border-subtle)" }}>
-              <span className="mono" style={{ color: "var(--accent)" }}>
-                [{new Date(l.timestamp).toLocaleTimeString()}] {l.eventType}
-              </span>{" "}
-              ({l.outcome}) — {l.summary}
+      {/* Right Inset Grouped Preference Panels */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        {category === "general" && (
+          <>
+            <div>
+              <div className="apple-section-title">Appearance</div>
+              <div className="apple-group">
+                <div className="apple-row">
+                  <div>
+                    <div style={{ fontWeight: 500, fontSize: 13 }}>Theme</div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      Match macOS desktop appearance or lock Light/Dark mode
+                    </div>
+                  </div>
+                  <div className="segmented">
+                    {(["system", "light", "dark"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`segmented-btn ${settings.appearance === mode ? "active" : ""}`}
+                        onClick={() => onUpdateSettings({ ...settings, appearance: mode })}
+                        style={{ textTransform: "capitalize" }}
+                      >
+                        {mode === "system" ? "Auto" : mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
-          ))}
-        </div>
+
+            <div>
+              <div className="apple-section-title">Continuity Behavior</div>
+              <div className="apple-group">
+                <div className="apple-row">
+                  <div>
+                    <div style={{ fontWeight: 500, fontSize: 13 }}>Automatic Reconnection</div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      Auto-reconnect on network switch or Mac wake
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="apple-switch"
+                    checked={settings.autoReconnect}
+                    onChange={(e) => onUpdateSettings({ ...settings, autoReconnect: e.target.checked })}
+                  />
+                </div>
+                <div className="apple-row">
+                  <div>
+                    <div style={{ fontWeight: 500, fontSize: 13 }}>Notification Forwarding</div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      Forward Android notifications to macOS Notification Center
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="apple-switch"
+                    checked={settings.notificationsEnabled}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, notificationsEnabled: e.target.checked })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {category === "network" && (
+          <div>
+            <div className="apple-section-title">Remote Networking (Cloudflare Workers + Optional TURN)</div>
+            <div className="apple-group">
+              <div className="apple-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div style={{ fontWeight: 500, fontSize: 13 }}>Cloudflare Worker Signaling URL</div>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Free-tier Durable Object rendezvous endpoint for signaling only (media never touches Cloudflare storage).
+                </div>
+                <input
+                  className="input"
+                  placeholder="https://bridgeos-signaling.<your-subdomain>.workers.dev"
+                  value={settings.signalingUrl}
+                  onChange={(e) => onUpdateSettings({ ...settings, signalingUrl: e.target.value })}
+                />
+              </div>
+
+              <div className="apple-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div style={{ fontWeight: 500, fontSize: 13 }}>Optional Self-Hosted TURN Relay</div>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  Configure a custom coturn/TURN server only when symmetric carrier NAT blocks direct STUN traversal.
+                </div>
+                <div className="grid-3">
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>TURN URLs</div>
+                    <input
+                      className="input"
+                      placeholder="turn:turn.example.org:3478"
+                      value={settings.customTurnUrls}
+                      onChange={(e) => onUpdateSettings({ ...settings, customTurnUrls: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Username</div>
+                    <input
+                      className="input"
+                      value={settings.customTurnUsername}
+                      onChange={(e) =>
+                        onUpdateSettings({ ...settings, customTurnUsername: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Credential</div>
+                    <input
+                      type="password"
+                      className="input"
+                      value={settings.customTurnCredential}
+                      onChange={(e) =>
+                        onUpdateSettings({ ...settings, customTurnCredential: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {category === "devices" && (
+          <div>
+            <div className="apple-section-title">Paired Android Devices ({pairedDevices.length})</div>
+            {pairedDevices.length === 0 ? (
+              <div className="card empty-state">No Android devices paired yet.</div>
+            ) : (
+              <div className="apple-group">
+                {pairedDevices.map((dev) => (
+                  <div key={dev.deviceId} className="apple-row">
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                        <span>{dev.deviceName} ({dev.model})</span>
+                        {dev.revoked && <span className="pill err">Revoked</span>}
+                      </div>
+                      <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                        {dev.fingerprint}
+                      </div>
+                    </div>
+                    {!dev.revoked && (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => onRevokeDevice(dev.deviceId)}
+                      >
+                        <Trash2 size={12} /> Revoke Trust
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {category === "security" && (
+          <>
+            <div>
+              <div className="apple-section-title">Mac Cryptographic Identity (macOS Keychain)</div>
+              <div className="apple-group">
+                <div className="apple-row">
+                  <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    <KeyRound size={14} color="var(--apple-blue)" /> Device ID
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>{identity?.deviceId ?? "—"}</span>
+                </div>
+                <div className="apple-row">
+                  <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    <ShieldCheck size={14} color="var(--apple-green)" /> ECDSA P-256 Fingerprint
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>{identity?.fingerprint ?? "—"}</span>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div className="apple-section-title">Security Audit Log ({auditLogs.length})</div>
+              <div className="apple-group" style={{ maxHeight: 300, overflowY: "auto" }}>
+                {auditLogs.length === 0 ? (
+                  <div className="apple-row" style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                    No audit events recorded yet.
+                  </div>
+                ) : (
+                  auditLogs.map((l) => (
+                    <div key={l.id} className="apple-row" style={{ padding: "8px 14px", fontSize: 12 }}>
+                      <div>
+                        <span className="mono" style={{ color: "var(--apple-blue)", fontWeight: 600 }}>
+                          {l.eventType}
+                        </span>{" "}
+                        <span style={{ color: "var(--text-muted)" }}>({l.outcome})</span> — {l.summary}
+                      </div>
+                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                        {new Date(l.timestamp).toLocaleTimeString()}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

@@ -705,30 +705,53 @@ export function MirrorPage({
         : null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div className="card">
-        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`btn ${engine === "local_usb" ? "btn-primary" : ""}`}
-            onClick={() => setEngine("local_usb")}
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Apple iPhone Mirroring Controls Card */}
+      <div className="card" style={{ padding: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexWrap: "wrap", gap: 10 }}>
+          <div className="segmented">
+            <button
+              type="button"
+              className={`segmented-btn ${engine === "local_usb" ? "active" : ""}`}
+              onClick={() => setEngine("local_usb")}
+            >
+              USB Mirror (VideoToolbox)
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${engine === "local_wifi" ? "active" : ""}`}
+              onClick={() => setEngine("local_wifi")}
+            >
+              Local Wi-Fi
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${engine === "embedded" ? "active" : ""}`}
+              onClick={() => setEngine("embedded")}
+            >
+              {isRemoteWebRtc ? "Remote WebRTC (Primary)" : "Remote WebRTC"}
+            </button>
+          </div>
+          <span
+            className={`pill ${
+              hasPresentedFrame
+                ? "ok"
+                : activeStreamRunning
+                  ? "warn"
+                  : scrcpyStatus?.lastError
+                    ? "danger"
+                    : "warn"
+            }`}
+            style={{ fontSize: 11 }}
           >
-            <Zap size={14} /> USB Mirror (Embedded VideoToolbox)
-          </button>
-          <button
-            type="button"
-            className={`btn ${engine === "local_wifi" ? "btn-primary" : ""}`}
-            onClick={() => setEngine("local_wifi")}
-          >
-            Local Wi-Fi Mirror (Embedded)
-          </button>
-          <button
-            type="button"
-            className={`btn ${engine === "embedded" ? "btn-primary" : ""}`}
-            onClick={() => setEngine("embedded")}
-          >
-            <MonitorSmartphone size={14} /> {isRemoteWebRtc ? "Remote WebRTC (Primary)" : "Remote WebRTC"}
-          </button>
+            {hasPresentedFrame
+              ? `Mirror Live · ${activeW}×${activeH} @ ${formatTelemetryMetric(renderedFps, "FPS")}`
+              : activeStreamRunning
+                ? "Connecting & Decoding First Frame…"
+                : scrcpyStatus?.lastError
+                  ? "Stopped with Error"
+                  : "Not Mirroring"}
+          </span>
         </div>
 
         <div className="grid-4">
@@ -835,7 +858,7 @@ export function MirrorPage({
           </div>
         )}
 
-        <div style={{ display: "flex", gap: 10, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
           {engine !== "embedded" ? (
             !scrcpyActive ? (
               <button
@@ -844,11 +867,11 @@ export function MirrorPage({
                 disabled={!scrcpyStatus?.scrcpyAvailable || (engine === "local_usb" && !readyAdb)}
                 onClick={startScrcpyEmbedded}
               >
-                <Play size={14} /> Start Embedded Mirror
+                <Play size={13} /> Start Embedded Mirror
               </button>
             ) : (
               <button type="button" className="btn btn-danger" onClick={onStopScrcpy}>
-                <Square size={14} /> Stop Mirror (PID {scrcpyStatus?.pid ?? "N/A"})
+                <Square size={13} /> Stop Mirror (PID {scrcpyStatus?.pid ?? "N/A"})
               </button>
             )
           ) : !mirrorRunning ? (
@@ -866,18 +889,18 @@ export function MirrorPage({
                 })
               }
             >
-              <Play size={14} /> Start Remote Mirror
+              <Play size={13} /> Start Remote Mirror
             </button>
           ) : (
             <button type="button" className="btn btn-danger" onClick={onStopRemoteMirror}>
-              <Square size={14} /> Stop Mirror
+              <Square size={13} /> Stop Mirror
             </button>
           )}
 
           {activeStreamRunning && (
             <>
               <button type="button" className="btn" onClick={toggleStageFullscreen}>
-                {isStageFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                {isStageFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 {isStageFullscreen ? "Exit Fullscreen" : "Fullscreen"}
               </button>
               <button
@@ -891,36 +914,15 @@ export function MirrorPage({
                   }
                 }}
               >
-                <RefreshCw size={14} /> Resync Frame
+                <RefreshCw size={13} /> Resync Frame
               </button>
             </>
           )}
-
-          <span
-            className={`pill ${
-              hasPresentedFrame
-                ? "ok"
-                : activeStreamRunning
-                  ? "warn"
-                  : scrcpyStatus?.lastError
-                    ? "danger"
-                    : "warn"
-            }`}
-            style={{ marginLeft: "auto", fontSize: 11 }}
-          >
-            {hasPresentedFrame
-              ? `Mirror Live · ${activeW}×${activeH} @ ${formatTelemetryMetric(renderedFps, "FPS")}`
-              : activeStreamRunning
-                ? "Connecting & Decoding First Frame…"
-                : scrcpyStatus?.lastError
-                  ? "Stopped with Error"
-                  : "Not Mirroring"}
-          </span>
         </div>
       </div>
 
-      {/* EMBEDDED LIVE PHONE DISPLAY STAGE */}
-      <div className="card">
+      {/* EMBEDDED iPHONE-MIRRORING STYLE PHONE STAGE (Frozen Video/Trackpad Engine Preserved) */}
+      <div className="card" style={{ padding: 14 }}>
         <div
           style={{
             display: "flex",
@@ -1126,25 +1128,37 @@ export function MirrorPage({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("back")}>
-              <ArrowLeft size={14} /> Back
+          <div
+            style={{
+              display: "inline-flex",
+              gap: 6,
+              flexWrap: "wrap",
+              justifyContent: "center",
+              padding: "6px 10px",
+              borderRadius: 999,
+              background: "rgba(255,255,255,0.08)",
+              border: "1px solid rgba(255,255,255,0.12)",
+              backdropFilter: "blur(12px)",
+            }}
+          >
+            <button type="button" className="btn" style={{ borderRadius: 999 }} disabled={!canSendInput} onClick={() => sendNav("back")}>
+              <ArrowLeft size={13} /> Back
             </button>
-            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("home")}>
-              <Home size={14} /> Home
+            <button type="button" className="btn" style={{ borderRadius: 999 }} disabled={!canSendInput} onClick={() => sendNav("home")}>
+              <Home size={13} /> Home
             </button>
-            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("recents")}>
-              <Layers size={14} /> Recents
+            <button type="button" className="btn" style={{ borderRadius: 999 }} disabled={!canSendInput} onClick={() => sendNav("recents")}>
+              <Layers size={13} /> Recents
             </button>
-            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("notifications")}>
-              <Bell size={14} /> Shade
+            <button type="button" className="btn" style={{ borderRadius: 999 }} disabled={!canSendInput} onClick={() => sendNav("notifications")}>
+              <Bell size={13} /> Shade
             </button>
-            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("power")}>
-              <Power size={14} /> Power
+            <button type="button" className="btn" style={{ borderRadius: 999 }} disabled={!canSendInput} onClick={() => sendNav("power")}>
+              <Power size={13} /> Power
             </button>
             {isStageFullscreen && (
-              <button type="button" className="btn btn-danger" onClick={toggleStageFullscreen}>
-                <Minimize2 size={14} /> Exit Fullscreen
+              <button type="button" className="btn btn-danger" style={{ borderRadius: 999 }} onClick={toggleStageFullscreen}>
+                <Minimize2 size={13} /> Exit Fullscreen
               </button>
             )}
           </div>
