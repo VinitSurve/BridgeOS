@@ -14,7 +14,6 @@ import {
   Smartphone,
   Usb,
   Wifi,
-  X,
 } from "lucide-react";
 import type {
   AuditLogEntry,
@@ -30,6 +29,14 @@ import type {
   PairingQrOffer,
   SessionAuthState,
 } from "../services/bridgeClient";
+import {
+  DisclosureSection,
+  GroupedList,
+  GroupedRow,
+  PageHeader,
+  SectionHeading,
+  SheetModal,
+} from "../components/ui/AppleUI";
 
 interface HomePageProps {
   identity: DeviceIdentity | null;
@@ -55,6 +62,21 @@ interface HomePageProps {
   onConnectLan: (host: string, port: number) => void;
   onConnectRemote: (deviceId: string) => void;
   onDisconnect: () => void;
+}
+
+function friendlyTransportName(mode: TransportMode): string {
+  switch (mode) {
+    case "usb":
+      return "Connected over USB";
+    case "lan":
+      return "Connected on Local Wi-Fi";
+    case "webrtc_direct":
+      return "Connected via Remote P2P";
+    case "webrtc_turn":
+      return "Connected via TURN Relay";
+    default:
+      return "Ready to connect your phone";
+  }
 }
 
 export function HomePage({
@@ -117,340 +139,244 @@ export function HomePage({
   const isAuthenticated = transportMode !== "disconnected" && authState === "authenticated";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      {/* Continuity Device Hero + Pairing Split */}
-      <div className="grid-2" style={{ alignItems: "stretch" }}>
+    <>
+      <PageHeader
+        title="Home"
+        subtitle="Seamless continuity across your Mac and Android device"
+        action={
+          <div style={{ display: "flex", gap: 10 }}>
+            <button type="button" className="btn" onClick={onRefreshDiscovery}>
+              <RefreshCw size={15} /> Refresh
+            </button>
+            <button type="button" className="btn btn-primary" onClick={onGenerateQr}>
+              <QrCode size={15} /> Pair New Device
+            </button>
+          </div>
+        }
+      />
+
+      {/* Primary Hero Device Card */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
         <div
-          className="card"
-          style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 14 }}
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 16,
+            flexWrap: "wrap",
+          }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <div
-                style={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: 12,
-                  background: isAuthenticated
-                    ? "linear-gradient(145deg, rgba(0, 122, 255, 0.16), rgba(40, 205, 65, 0.14))"
-                    : "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <Smartphone size={22} color={isAuthenticated ? "var(--apple-blue)" : "var(--text-muted)"} />
+          <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+            <div
+              style={{
+                width: 58,
+                height: 58,
+                borderRadius: 15,
+                background: isAuthenticated
+                  ? "linear-gradient(155deg, rgba(0, 122, 255, 0.18), rgba(40, 205, 65, 0.16))"
+                  : "var(--bg-elevated)",
+                border: "1px solid var(--apple-sep)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <Smartphone size={28} color={isAuthenticated ? "var(--apple-blue)" : "var(--text-muted)"} />
+            </div>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 700, fontSize: 22, letterSpacing: "-0.022em" }}>
+                  {activePeer?.deviceName ?? "No Paired Phone"}
+                </span>
+                {isAuthenticated && <span className="pill ok">Connected</span>}
               </div>
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontWeight: 600, fontSize: 16, letterSpacing: "-0.02em" }}>
-                    {activePeer?.deviceName ?? "No Paired Phone Connected"}
-                  </span>
-                  {isAuthenticated && (
-                    <span className="pill ok" style={{ fontSize: 10, padding: "1px 7px" }}>
-                      Continuity Ready
-                    </span>
-                  )}
-                </div>
-                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-                  {transportMode === "disconnected"
-                    ? "Ready to connect over USB, Local Wi-Fi, or Remote Cloudflare WebRTC"
-                    : isAuthenticated
-                      ? `Authenticated via ${transportMode.toUpperCase()}${transportEndpoint ? ` · ${transportEndpoint}` : ""}`
-                      : authState === "authenticating"
-                        ? `Transport open (${transportMode.toUpperCase()}) · Verifying identity…`
-                        : `Transport open (${transportMode.toUpperCase()}) · Not authenticated${authFailureCode ? ` (${authFailureCode})` : ""}`}
-                </div>
+              <div style={{ fontSize: 15, color: "var(--apple-label-2)", marginTop: 3 }}>
+                {transportMode === "disconnected"
+                  ? "Choose USB, Local Wi-Fi, or Remote Cloud below to connect."
+                  : isAuthenticated
+                    ? friendlyTransportName(transportMode)
+                    : authState === "authenticating"
+                      ? "Verifying device identity…"
+                      : `Authentication incomplete${authFailureCode ? ` (${authFailureCode})` : ""}`}
               </div>
             </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 10 }}>
+            {qrDataUrl && pairingOffer && !qrSheetOpen && (
+              <button type="button" className="btn" onClick={() => setQrSheetOpen(true)}>
+                <QrCode size={15} /> Show QR Code
+              </button>
+            )}
             {transportMode !== "disconnected" && (
-              <button type="button" className="btn" onClick={onDisconnect}>
+              <button type="button" className="btn btn-lg" onClick={onDisconnect}>
                 Disconnect
               </button>
             )}
           </div>
-
-          {transportError && (
-            <div
-              style={{
-                padding: "9px 12px",
-                borderRadius: 10,
-                background: "var(--apple-red-tint)",
-                border: "1px solid rgba(255, 59, 48, 0.28)",
-                color: "var(--apple-red)",
-                fontSize: 12,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
-              <span>{transportError}</span>
-              {transportMode !== "disconnected" && authFailureCode === "DEVICE_NOT_REGISTERED" && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ flexShrink: 0 }}
-                  onClick={onSendUsbPairOffer}
-                >
-                  Pair via USB
-                </button>
-              )}
-            </div>
-          )}
-
-          {telemetry ? (
-            <div className="grid-3">
-              <div
-                style={{
-                  padding: "11px 12px",
-                  borderRadius: 10,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <BatteryCharging size={13} color="var(--apple-green)" /> Battery
-                </div>
-                <div className="tabular" style={{ fontSize: 21, fontWeight: 700, marginTop: 4, letterSpacing: "-0.02em" }}>
-                  {telemetry.batteryPercent}%{telemetry.isCharging ? " ⚡" : ""}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                  {telemetry.isCharging ? "Charging" : "On battery"}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  padding: "11px 12px",
-                  borderRadius: 10,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <HardDrive size={13} color="var(--apple-blue)" /> Storage
-                </div>
-                <div className="tabular" style={{ fontSize: 21, fontWeight: 700, marginTop: 4, letterSpacing: "-0.02em" }}>
-                  {storagePct}% used
-                </div>
-                <div
-                  style={{
-                    height: 4,
-                    borderRadius: 99,
-                    background: "var(--apple-fill)",
-                    marginTop: 5,
-                    overflow: "hidden",
-                  }}
-                >
-                  <div
-                    style={{
-                      width: `${Math.min(100, storagePct)}%`,
-                      height: "100%",
-                      borderRadius: 99,
-                      background: storagePct > 88 ? "var(--apple-orange)" : "var(--apple-blue)",
-                    }}
-                  />
-                </div>
-                <div className="tabular" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                  {(telemetry.storageFreeBytes / 1024 ** 3).toFixed(1)} GB free
-                </div>
-              </div>
-
-              <div
-                style={{
-                  padding: "11px 12px",
-                  borderRadius: 10,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <Wifi size={13} color="var(--apple-teal)" /> Network
-                </div>
-                <div
-                  style={{
-                    fontSize: 15,
-                    fontWeight: 700,
-                    marginTop: 6,
-                    letterSpacing: "-0.015em",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                  title={telemetry.wifiSsid || telemetry.networkType.toUpperCase()}
-                >
-                  {telemetry.wifiSsid || telemetry.networkType.toUpperCase()}
-                </div>
-                <div className="tabular" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                  {telemetry.rttMs !== undefined ? `${telemetry.rttMs} ms RTT` : telemetry.ipAddress ?? "—"}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div
-              style={{
-                padding: "18px 14px",
-                borderRadius: 10,
-                background: "var(--bg-elevated)",
-                textAlign: "center",
-                fontSize: 12,
-                color: "var(--text-muted)",
-              }}
-            >
-              Live battery, storage, and network status will appear once your Android device authenticates.
-            </div>
-          )}
         </div>
 
-        {/* Pair New Device Card */}
-        <div
-          className="card"
-          style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 12 }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <div
-                style={{
-                  width: 34,
-                  height: 34,
-                  borderRadius: 9,
-                  background: "var(--apple-blue-tint)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <QrCode size={18} color="var(--apple-blue)" />
-              </div>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>Pair New Android Device</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  ECDSA P-256 · End-to-end device trust
-                </div>
-              </div>
-            </div>
-            <div style={{ display: "flex", gap: 6 }}>
-              {qrDataUrl && pairingOffer && !qrSheetOpen && (
-                <button type="button" className="btn" onClick={() => setQrSheetOpen(true)}>
-                  Show QR
-                </button>
-              )}
-              <button type="button" className="btn btn-primary" onClick={onGenerateQr}>
-                Generate QR Offer
-              </button>
-            </div>
-          </div>
-
+        {transportError && (
           <div
-            className="apple-group"
-            style={{ background: "var(--bg-elevated)" }}
+            style={{
+              padding: "12px 16px",
+              borderRadius: 12,
+              background: "var(--apple-red-tint)",
+              border: "1px solid rgba(255, 59, 48, 0.25)",
+              color: "var(--apple-red)",
+              fontSize: 14.5,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
           >
-            <div className="apple-row" style={{ minHeight: 38, padding: "7px 12px" }}>
-              <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-secondary)" }}>
-                <Laptop size={14} color="var(--apple-blue)" />
-                Mac Identity
-              </span>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>{identity?.deviceName ?? "Loading…"}</span>
-            </div>
-            <div className="apple-row" style={{ minHeight: 38, padding: "7px 12px" }}>
-              <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-secondary)" }}>
-                <ShieldCheck size={14} color="var(--apple-green)" />
-                Key Fingerprint
-              </span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-primary)" }}>
-                {identity?.fingerprint ? `${identity.fingerprint.slice(0, 23)}…` : "—"}
-              </span>
-            </div>
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--text-muted)" }}>
-            <span>
-              {pairingOffer
-                ? `Active offer expires at ${new Date(pairingOffer.expiresAt).toLocaleTimeString()}`
-                : "Generate a single-use cryptographic QR offer to authorize your phone."}
-            </span>
-            {transportMode !== "disconnected" && pairingOffer && (
-              <button type="button" className="btn" onClick={onSendUsbPairOffer}>
-                <Send size={12} /> Send to Phone
+            <span>{transportError}</span>
+            {transportMode !== "disconnected" && authFailureCode === "DEVICE_NOT_REGISTERED" && (
+              <button type="button" className="btn btn-primary" onClick={onSendUsbPairOffer}>
+                Pair via USB
               </button>
             )}
           </div>
-        </div>
+        )}
+
+        {telemetry ? (
+          <div className="grid-3">
+            <div
+              style={{
+                padding: "16px 18px",
+                borderRadius: 12,
+                background: "var(--bg-elevated)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 14, fontWeight: 600, color: "var(--apple-label-2)" }}>
+                <BatteryCharging size={17} color="var(--apple-green)" /> Battery
+              </div>
+              <div className="tabular" style={{ fontSize: 28, fontWeight: 700, marginTop: 6, letterSpacing: "-0.025em" }}>
+                {telemetry.batteryPercent}%{telemetry.isCharging ? " ⚡" : ""}
+              </div>
+              <div style={{ fontSize: 13.5, color: "var(--apple-label-2)", marginTop: 3 }}>
+                {telemetry.isCharging ? "Charging" : "On battery"}
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "16px 18px",
+                borderRadius: 12,
+                background: "var(--bg-elevated)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 14, fontWeight: 600, color: "var(--apple-label-2)" }}>
+                <HardDrive size={17} color="var(--apple-blue)" /> Storage
+              </div>
+              <div className="tabular" style={{ fontSize: 28, fontWeight: 700, marginTop: 6, letterSpacing: "-0.025em" }}>
+                {storagePct}% used
+              </div>
+              <div style={{ height: 5, borderRadius: 99, background: "var(--apple-fill)", marginTop: 8, overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${Math.min(100, storagePct)}%`,
+                    height: "100%",
+                    borderRadius: 99,
+                    background: storagePct > 88 ? "var(--apple-orange)" : "var(--apple-blue)",
+                  }}
+                />
+              </div>
+              <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)", marginTop: 6 }}>
+                {(telemetry.storageFreeBytes / 1024 ** 3).toFixed(1)} GB available
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "16px 18px",
+                borderRadius: 12,
+                background: "var(--bg-elevated)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 14, fontWeight: 600, color: "var(--apple-label-2)" }}>
+                <Wifi size={17} color="var(--apple-teal)" /> Network
+              </div>
+              <div
+                style={{
+                  fontSize: 21,
+                  fontWeight: 700,
+                  marginTop: 8,
+                  letterSpacing: "-0.018em",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+                title={telemetry.wifiSsid || telemetry.networkType.toUpperCase()}
+              >
+                {telemetry.wifiSsid || telemetry.networkType.toUpperCase()}
+              </div>
+              <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)", marginTop: 5 }}>
+                {telemetry.rttMs !== undefined
+                  ? `${telemetry.rttMs} ms latency`
+                  : telemetry.ipAddress ?? "Active connection"}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: "22px 18px",
+              borderRadius: 12,
+              background: "var(--bg-elevated)",
+              fontSize: 15,
+              color: "var(--apple-label-2)",
+            }}
+          >
+            Battery, storage, and network status will appear once your phone connects.
+          </div>
+        )}
       </div>
 
-      {/* Discovery & Connection Transports */}
+      {/* Calm Grouped Connection Options */}
       <div>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-          <div className="apple-section-title" style={{ marginBottom: 0 }}>
-            Connection Transports
-          </div>
-          <button type="button" className="btn" onClick={onRefreshDiscovery}>
-            <RefreshCw size={12} /> Refresh
-          </button>
-        </div>
-
+        <SectionHeading
+          title="Connection Options"
+          subtitle="Connect over cable, local Wi-Fi, or across different networks"
+        />
         <div className="grid-3">
           {/* USB */}
-          <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
-              <span
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 6,
-                  background: "var(--apple-blue)",
-                  color: "#fff",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Usb size={13} />
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span className="apple-icon-badge" style={{ background: "var(--apple-blue)" }}>
+                <Usb size={18} />
               </span>
-              USB Cable (ADB)
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 16 }}>USB Cable</div>
+                <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Fastest · Direct link</div>
+              </div>
             </div>
             {adbDevices.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                No USB Android devices detected. Connect a USB cable with USB Debugging enabled.
+              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)", lineHeight: 1.45 }}>
+                Plug in your phone with a USB cable to connect automatically.
               </div>
             ) : (
-              <div className="apple-group" style={{ background: "var(--bg-elevated)" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {adbDevices.map((d) => (
-                  <div key={d.serial} className="apple-row" style={{ padding: "8px 10px" }}>
+                  <div
+                    key={d.serial}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>{d.model ?? d.serial}</div>
-                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {d.serial.slice(0, 18)} · {d.state}
+                      <div style={{ fontWeight: 600, fontSize: 14.5 }}>{d.model ?? "Android Device"}</div>
+                      <div style={{ fontSize: 13, color: "var(--apple-label-2)" }}>
+                        {d.state === "device" ? "Ready" : d.state}
                       </div>
                     </div>
                     <button
@@ -468,33 +394,34 @@ export function HomePage({
           </div>
 
           {/* Local Wi-Fi */}
-          <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
-              <span
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 6,
-                  background: "var(--apple-green)",
-                  color: "#fff",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Wifi size={13} />
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span className="apple-icon-badge" style={{ background: "var(--apple-green)" }}>
+                <Wifi size={18} />
               </span>
-              Local Wi-Fi (LAN)
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 16 }}>Local Wi-Fi</div>
+                <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Same network discovery</div>
+              </div>
             </div>
             {lanDevices.length > 0 && (
-              <div className="apple-group" style={{ background: "var(--bg-elevated)" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {lanDevices.map((d) => (
-                  <div key={d.deviceId} className="apple-row" style={{ padding: "8px 10px" }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>{d.deviceName}</div>
-                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {d.host}:{d.port}
-                      </div>
+                  <div
+                    key={d.deviceId}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, fontSize: 14.5 }}>{d.deviceName}</div>
+                      <div style={{ fontSize: 13, color: "var(--apple-label-2)" }}>{d.host}</div>
                     </div>
                     <button
                       type="button"
@@ -507,18 +434,12 @@ export function HomePage({
                 ))}
               </div>
             )}
-            <div style={{ display: "flex", gap: 6, marginTop: "auto" }}>
+            <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
               <input
                 className="input"
-                placeholder="Phone IP (e.g. 192.168.0.101)"
+                placeholder="Phone IP address"
                 value={manualHost}
                 onChange={(e) => setManualHost(e.target.value)}
-              />
-              <input
-                className="input tabular"
-                style={{ width: 68 }}
-                value={manualPort}
-                onChange={(e) => setManualPort(e.target.value)}
               />
               <button
                 type="button"
@@ -531,55 +452,53 @@ export function HomePage({
             </div>
           </div>
 
-          {/* Remote Cloudflare WebRTC */}
-          <div className="card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
-              <span
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 6,
-                  background: "var(--apple-indigo)",
-                  color: "#fff",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Globe size={13} />
+          {/* Remote Cloud */}
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span className="apple-icon-badge" style={{ background: "var(--apple-indigo)" }}>
+                <Globe size={18} />
               </span>
-              Remote WebRTC
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 16 }}>Remote Cloud</div>
+                <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Mobile data & off-network</div>
+              </div>
             </div>
             {!signalingUrl ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Configure your Cloudflare Worker URL in <strong>Settings</strong> for cross-network access.
+              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>
+                Configure remote signaling in Settings to connect off-network.
               </div>
             ) : pairedDevices.filter((p) => !p.revoked).length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Pair a device locally first to authorize cross-network WebRTC sessions.
+              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>
+                Pair your phone once to enable remote access across networks.
               </div>
             ) : (
-              <div className="apple-group" style={{ background: "var(--bg-elevated)" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {pairedDevices
                   .filter((p) => !p.revoked)
                   .map((p) => {
                     const online = Boolean(remotePeerOnline[p.deviceId]);
                     return (
-                      <div key={p.deviceId} className="apple-row" style={{ padding: "8px 10px" }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 12, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <span>{p.deviceName}</span>
-                            <span className={`pill ${online ? "ok" : ""}`} style={{ fontSize: 10, padding: "1px 6px" }}>
-                              {online ? "Online on Cloudflare" : "Waiting on Phone"}
-                            </span>
-                          </div>
-                          <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                            {p.fingerprint.slice(0, 17)}…
-                          </div>
+                      <div
+                        key={p.deviceId}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                          padding: "12px 14px",
+                          borderRadius: 10,
+                          background: "var(--bg-elevated)",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 600, fontSize: 14.5 }}>{p.deviceName}</span>
+                          <span className={`pill ${online ? "ok" : ""}`}>
+                            {online ? "Available Remotely" : "Waiting on Phone"}
+                          </span>
                         </div>
                         <button
                           type="button"
                           className="btn btn-primary"
+                          style={{ width: "100%" }}
                           onClick={() => onConnectRemote(p.deviceId)}
                         >
                           Connect Remote
@@ -589,125 +508,136 @@ export function HomePage({
                   })}
               </div>
             )}
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Secondary Diagnostics & Security Activity */}
+      <DisclosureSection
+        title="Connection Diagnostics & Activity"
+        subtitle={`${auditLogs.length} security and session events · ${identity?.deviceName ?? "Mac"}`}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <GroupedList style={{ background: "var(--bg-elevated)", boxShadow: "none" }}>
+            <GroupedRow>
+              <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14.5, color: "var(--apple-label-2)" }}>
+                <Laptop size={16} color="var(--apple-blue)" /> Mac Identity
+              </span>
+              <span style={{ fontSize: 14.5, fontWeight: 600 }}>{identity?.deviceName ?? "Loading…"}</span>
+            </GroupedRow>
+            <GroupedRow>
+              <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14.5, color: "var(--apple-label-2)" }}>
+                <ShieldCheck size={16} color="var(--apple-green)" /> Fingerprint
+              </span>
+              <span className="mono" style={{ fontSize: 13 }}>{identity?.fingerprint ?? "—"}</span>
+            </GroupedRow>
+            {transportEndpoint && (
+              <GroupedRow>
+                <span style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>Active Endpoint</span>
+                <span className="mono" style={{ fontSize: 13 }}>{transportEndpoint}</span>
+              </GroupedRow>
+            )}
             {remoteIceDiag && (
-              <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: "auto" }}>
-                ICE: {remoteIceDiag.iceConnectionState} · DC: {remoteIceDiag.dataChannelState}
-                {remoteIceDiag.candidateType
-                  ? ` · ${remoteIceDiag.candidateType} (${remoteIceDiag.transportProtocol ?? "udp"})`
-                  : ""}
-                {` · ${remoteIceDiag.turnConfigured ? "TURN active" : "Free STUN"}`}
-              </div>
+              <GroupedRow>
+                <span style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>WebRTC ICE Path</span>
+                <span className="mono" style={{ fontSize: 13 }}>
+                  {remoteIceDiag.iceConnectionState} · DC {remoteIceDiag.dataChannelState}
+                  {remoteIceDiag.candidateType ? ` · ${remoteIceDiag.candidateType}` : ""}
+                  {remoteIceDiag.turnConfigured ? " · Custom TURN" : " · Free STUN"}
+                </span>
+              </GroupedRow>
+            )}
+          </GroupedList>
+
+          <div>
+            <div style={{ fontSize: 14.5, fontWeight: 600, marginBottom: 8 }}>Recent Activity</div>
+            {auditLogs.length === 0 ? (
+              <div style={{ fontSize: 14, color: "var(--apple-label-2)" }}>No continuity activity yet.</div>
+            ) : (
+              <GroupedList style={{ background: "var(--bg-elevated)", boxShadow: "none" }}>
+                {auditLogs.slice(0, 6).map((log) => (
+                  <GroupedRow key={log.id}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <span className="pill accent mono">{log.eventType}</span>
+                      <span style={{ fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {log.summary}
+                      </span>
+                    </div>
+                    <span className="tabular" style={{ fontSize: 13, color: "var(--apple-label-2)", flexShrink: 0 }}>
+                      {new Date(log.timestamp).toLocaleTimeString()}
+                    </span>
+                  </GroupedRow>
+                ))}
+              </GroupedList>
             )}
           </div>
         </div>
-      </div>
+      </DisclosureSection>
 
-      {/* Security & Continuity Activity */}
-      <div>
-        <div className="apple-section-title">Recent Security & Continuity Activity</div>
-        <div className="apple-group">
-          {auditLogs.length === 0 ? (
-            <div className="apple-row" style={{ color: "var(--text-muted)", fontSize: 12 }}>
-              No continuity activity recorded yet.
-            </div>
-          ) : (
-            auditLogs.slice(0, 6).map((log) => (
-              <div key={log.id} className="apple-row" style={{ minHeight: 38, padding: "7px 14px", fontSize: 12 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  <span className="pill accent mono" style={{ fontSize: 10, padding: "1px 7px" }}>
-                    {log.eventType}
-                  </span>
-                  <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {log.summary}
-                  </span>
-                </div>
-                <span className="tabular" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                  {new Date(log.timestamp).toLocaleTimeString()}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* Native macOS QR Pairing Sheet */}
-      {qrSheetOpen && qrDataUrl && pairingOffer && (
-        <div className="sheet-backdrop" onClick={() => setQrSheetOpen(false)}>
-          <div className="sheet-panel" onClick={(e) => e.stopPropagation()} style={{ width: "min(540px, 92vw)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: "-0.02em" }}>
-                  Pair Android with {identity?.deviceName ?? "Mac"}
-                </div>
-                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  Scan with BridgeOS Android camera to exchange authenticated keys
-                </div>
-              </div>
-              <button type="button" className="btn" onClick={() => setQrSheetOpen(false)} aria-label="Close">
-                <X size={14} /> Done
-              </button>
-            </div>
-
-            <div style={{ display: "flex", gap: 18, alignItems: "center", flexWrap: "wrap" }}>
-              <img
-                src={qrDataUrl}
-                alt="BridgeOS Pairing QR Code"
+      {/* Native QR Pairing Sheet */}
+      <SheetModal
+        open={Boolean(qrSheetOpen && qrDataUrl && pairingOffer)}
+        onClose={() => setQrSheetOpen(false)}
+        title={`Pair Android with ${identity?.deviceName ?? "Mac"}`}
+        subtitle="Scan with BridgeOS on your Android phone to establish mutual cryptographic trust"
+        width={580}
+      >
+        {qrDataUrl && pairingOffer && (
+          <div style={{ display: "flex", gap: 22, alignItems: "center", flexWrap: "wrap" }}>
+            <img
+              src={qrDataUrl}
+              alt="BridgeOS Pairing QR Code"
+              style={{
+                width: 236,
+                height: 236,
+                borderRadius: 16,
+                background: "#ffffff",
+                padding: 12,
+                border: "1px solid var(--apple-sep)",
+                flexShrink: 0,
+              }}
+            />
+            <div style={{ flex: 1, minWidth: 230, fontSize: 14.5, lineHeight: 1.55, color: "var(--apple-label-2)" }}>
+              <div><strong>1.</strong> Open <strong>BridgeOS</strong> on Android and tap <em>Scan Mac QR</em>.</div>
+              <div><strong>2.</strong> Confirm this Mac fingerprint matches:</div>
+              <div
+                className="mono"
                 style={{
-                  width: 224,
-                  height: 224,
-                  borderRadius: 14,
-                  background: "#ffffff",
-                  padding: 10,
-                  border: "1px solid var(--border-subtle)",
-                  flexShrink: 0,
+                  fontSize: 13,
+                  margin: "8px 0 10px",
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  color: "var(--apple-blue)",
+                  wordBreak: "break-all",
                 }}
-              />
-              <div style={{ flex: 1, minWidth: 210, fontSize: 12.5, lineHeight: 1.55, color: "var(--text-secondary)" }}>
-                <div><strong>1.</strong> Open <strong>BridgeOS</strong> on your phone and tap <em>Scan Mac QR</em>.</div>
-                <div><strong>2.</strong> Confirm this Mac fingerprint matches:</div>
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: 11,
-                    marginTop: 6,
-                    marginBottom: 8,
-                    padding: "6px 8px",
-                    borderRadius: 8,
-                    background: "var(--bg-elevated)",
-                    color: "var(--apple-blue)",
-                    wordBreak: "break-all",
+              >
+                {identity?.fingerprint ?? "—"}
+              </div>
+              <div style={{ fontSize: 13, marginBottom: 14 }}>
+                Expires at {new Date(pairingOffer.expiresAt).toLocaleTimeString()}
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(JSON.stringify(pairingOffer)).then(() => setQrCopied(true));
                   }}
                 >
-                  {identity?.fingerprint ?? "—"}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  Endpoints: {pairingOffer.lanEndpoints.map((e) => `${e.host}:${e.port}`).join(", ") || "USB only"}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 12 }}>
-                  Expires {new Date(pairingOffer.expiresAt).toLocaleTimeString()}
-                </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(JSON.stringify(pairingOffer)).then(() => setQrCopied(true));
-                    }}
-                  >
-                    {qrCopied ? <Check size={13} /> : <Copy size={13} />}
-                    {qrCopied ? "Copied QR JSON ✓" : "Copy QR JSON"}
+                  {qrCopied ? <Check size={15} /> : <Copy size={15} />}
+                  {qrCopied ? "Copied QR JSON ✓" : "Copy QR JSON"}
+                </button>
+                {transportMode !== "disconnected" && (
+                  <button type="button" className="btn btn-primary" onClick={onSendUsbPairOffer}>
+                    <Send size={15} /> Send to Phone
                   </button>
-                  {transportMode !== "disconnected" && (
-                    <button type="button" className="btn btn-primary" onClick={onSendUsbPairOffer}>
-                      <Send size={13} /> Send to Phone
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
             </div>
           </div>
-        </div>
-      )}
-    </div>
+        )}
+      </SheetModal>
+    </>
   );
 }

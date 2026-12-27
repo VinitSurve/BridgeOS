@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Bluetooth,
   Delete,
-  Info,
   Mic,
   MicOff,
   Phone,
@@ -23,6 +22,14 @@ import type {
   ContactRecord,
   TransportMode,
 } from "@bridgeos/shared-types";
+import {
+  DisclosureSection,
+  EmptyStateCard,
+  GroupedList,
+  GroupedRow,
+  PageHeader,
+  SegmentedControl,
+} from "../components/ui/AppleUI";
 
 interface PhonePageProps {
   connected: boolean;
@@ -88,9 +95,14 @@ export function PhonePage({
 
   if (!connected) {
     return (
-      <div className="card empty-state">
-        Connect your Android phone first to access Contacts and cellular SIM calling.
-      </div>
+      <>
+        <PageHeader title="Phone" subtitle="Place and manage cellular calls using your Android SIM" />
+        <EmptyStateCard
+          icon={<Phone size={34} />}
+          title="Phone Not Connected"
+          description="Connect your Android phone from Home to access your contacts and place calls."
+        />
+      </>
     );
   }
 
@@ -103,22 +115,30 @@ export function PhonePage({
   const isWebRtc = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Active Call FaceTime/Phone Continuity Card */}
+    <>
+      <PageHeader
+        title="Phone"
+        subtitle={`${contacts.length} synced contacts`}
+        action={
+          <button type="button" className="btn" onClick={onRefreshContacts}>
+            <RefreshCw size={15} /> Sync Contacts
+          </button>
+        }
+      />
+
       {activeCall && activeCall.state !== "idle" && activeCall.state !== "disconnected" && (
         <div
           className="card"
           style={{
-            background: "linear-gradient(145deg, rgba(40, 205, 65, 0.14), rgba(0, 122, 255, 0.1))",
-            borderColor: "rgba(40, 205, 65, 0.35)",
+            background: "linear-gradient(145deg, rgba(40, 205, 65, 0.16), rgba(0, 122, 255, 0.12))",
           }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               <div
                 style={{
-                  width: 44,
-                  height: 44,
+                  width: 52,
+                  height: 52,
                   borderRadius: "50%",
                   background: "var(--apple-green)",
                   color: "#fff",
@@ -126,42 +146,34 @@ export function PhonePage({
                   alignItems: "center",
                   justifyContent: "center",
                   fontWeight: 700,
-                  fontSize: 17,
+                  fontSize: 20,
                 }}
               >
                 {(activeCall.contactName || activeCall.number || "C").charAt(0).toUpperCase()}
               </div>
               <div>
-                <div className="tabular" style={{ fontSize: 11, fontWeight: 700, color: "var(--apple-green)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                <div className="tabular" style={{ fontSize: 13, fontWeight: 700, color: "var(--apple-green-text)", textTransform: "uppercase" }}>
                   {activeCall.state.replace("_", " ")}
                   {activeCall.state === "active"
                     ? ` · ${formatDuration(activeCall.connectedAt ?? activeCall.startedAt)}`
                     : ""}
                 </div>
-                <div style={{ fontSize: 20, fontWeight: 700, letterSpacing: "-0.02em" }}>
+                <div style={{ fontSize: 24, fontWeight: 700, letterSpacing: "-0.02em" }}>
                   {activeCall.contactName || activeCall.number || "Cellular Call"}
                 </div>
-                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  {activeCall.number} · Route: {activeCall.audioRoute.toUpperCase()}
+                <div style={{ fontSize: 14, color: "var(--apple-label-2)" }}>
+                  {activeCall.number} · Audio via {activeCall.audioRoute}
                 </div>
               </div>
             </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               {activeCall.state === "ringing_incoming" ? (
                 <>
-                  <button
-                    type="button"
-                    className="btn btn-green"
-                    onClick={() => onCallAction({ type: "answer" })}
-                  >
-                    <PhoneIncoming size={14} /> Answer
+                  <button type="button" className="btn btn-green btn-lg" onClick={() => onCallAction({ type: "answer" })}>
+                    <PhoneIncoming size={16} /> Answer
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    onClick={() => onCallAction({ type: "reject" })}
-                  >
-                    <PhoneOff size={14} /> Reject
+                  <button type="button" className="btn btn-danger btn-lg" onClick={() => onCallAction({ type: "reject" })}>
+                    <PhoneOff size={16} /> Reject
                   </button>
                 </>
               ) : (
@@ -169,11 +181,9 @@ export function PhonePage({
                   <button
                     type="button"
                     className="btn"
-                    onClick={() =>
-                      onCallAction({ type: activeCall.isMuted ? "unmute" : "mute" })
-                    }
+                    onClick={() => onCallAction({ type: activeCall.isMuted ? "unmute" : "mute" })}
                   >
-                    {activeCall.isMuted ? <MicOff size={14} /> : <Mic size={14} />}
+                    {activeCall.isMuted ? <MicOff size={16} /> : <Mic size={16} />}
                     {activeCall.isMuted ? "Unmute" : "Mute"}
                   </button>
                   <button
@@ -186,7 +196,7 @@ export function PhonePage({
                       })
                     }
                   >
-                    <Volume2 size={14} />{" "}
+                    <Volume2 size={16} />
                     {activeCall.audioRoute === "speaker" ? "Earpiece" : "Speaker"}
                   </button>
                   <button
@@ -194,14 +204,10 @@ export function PhonePage({
                     className="btn"
                     onClick={() => onCallAction({ type: "audio_route", route: "bluetooth" })}
                   >
-                    <Bluetooth size={14} /> BT
+                    <Bluetooth size={16} /> Bluetooth
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    onClick={() => onCallAction({ type: "end" })}
-                  >
-                    <PhoneOff size={14} /> End
+                  <button type="button" className="btn btn-danger" onClick={() => onCallAction({ type: "end" })}>
+                    <PhoneOff size={16} /> End Call
                   </button>
                 </>
               )}
@@ -211,17 +217,13 @@ export function PhonePage({
       )}
 
       {callActionFeedback && (
-        <div
-          className="card"
-          style={{ padding: "8px 12px", fontSize: 12, color: "var(--text-secondary)" }}
-        >
+        <div className="card" style={{ padding: "12px 18px", fontSize: 14.5, color: "var(--apple-label-2)" }}>
           {callActionFeedback}
         </div>
       )}
 
-      {/* Apple Phone Keypad + Contacts Split */}
       <div className="grid-2" style={{ alignItems: "stretch" }}>
-        {/* Keypad */}
+        {/* Tactile Apple Keypad */}
         <div
           className="card"
           style={{
@@ -229,8 +231,8 @@ export function PhonePage({
             flexDirection: "column",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 14,
-            padding: "20px 18px",
+            gap: 18,
+            padding: "26px 22px",
           }}
         >
           <input
@@ -244,19 +246,19 @@ export function PhonePage({
               border: "none",
               outline: "none",
               textAlign: "center",
-              fontSize: 26,
+              fontSize: 30,
               fontWeight: 500,
               letterSpacing: "-0.02em",
-              color: "var(--text-primary)",
-              padding: "4px 8px",
+              color: "var(--apple-label)",
+              padding: "6px 10px",
             }}
           />
 
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(3, 68px)",
-              gap: "10px 16px",
+              gridTemplateColumns: "repeat(3, 74px)",
+              gap: "12px 20px",
               justifyContent: "center",
             }}
           >
@@ -266,111 +268,105 @@ export function PhonePage({
                 type="button"
                 onClick={() => setDialInput((prev) => prev + digit)}
                 style={{
-                  width: 68,
-                  height: 68,
+                  width: 74,
+                  height: 74,
                   borderRadius: "50%",
-                  border: "1px solid var(--border-subtle)",
+                  border: "none",
                   background: "var(--bg-elevated)",
-                  color: "var(--text-primary)",
+                  color: "var(--apple-label)",
                   display: "flex",
                   flexDirection: "column",
                   alignItems: "center",
                   justifyContent: "center",
                   cursor: "pointer",
                   fontFamily: "inherit",
-                  transition: "background 0.1s ease, transform 0.08s ease",
+                  boxShadow: "inset 0 0 0 0.5px var(--apple-sep)",
+                  transition: "background 0.12s ease, transform 0.08s ease",
                 }}
               >
-                <span className="tabular" style={{ fontSize: 22, fontWeight: 500, lineHeight: 1.05 }}>
+                <span className="tabular" style={{ fontSize: 26, fontWeight: 500, lineHeight: 1.05 }}>
                   {digit}
                 </span>
-                <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: "0.08em", color: "var(--text-muted)", marginTop: 2 }}>
+                <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: "0.08em", color: "var(--apple-label-2)", marginTop: 2 }}>
                   {sub}
                 </span>
               </button>
             ))}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 14, width: "100%", maxWidth: 260 }}>
-            <div style={{ width: 40 }} />
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 14, width: "100%", maxWidth: 280 }}>
+            <div style={{ width: 44 }} />
             <button
               type="button"
-              className="btn btn-green"
-              style={{
-                flex: 1,
-                height: 44,
-                borderRadius: 999,
-                justifyContent: "center",
-                fontSize: 13.5,
-              }}
+              className="btn btn-green btn-lg btn-pill"
+              style={{ flex: 1 }}
               disabled={!dialInput.trim()}
               onClick={() => onCallAction({ type: "dial", number: dialInput.trim() })}
             >
-              <Phone size={15} /> Call via Phone SIM
+              <Phone size={17} /> Call via Phone SIM
             </button>
             <button
               type="button"
               className="btn"
-              style={{ width: 40, height: 36, justifyContent: "center", padding: 0 }}
+              style={{ width: 44, height: 44, padding: 0, borderRadius: "50%" }}
               onClick={() => setDialInput((prev) => prev.slice(0, -1))}
               title="Backspace"
               aria-label="Backspace"
             >
-              <Delete size={15} />
+              <Delete size={18} />
             </button>
           </div>
         </div>
 
-        {/* Contacts */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", maxHeight: 468 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-            <span style={{ fontWeight: 600, fontSize: 14 }}>Contacts ({contacts.length})</span>
+        {/* Readable Contacts List */}
+        <div className="card" style={{ display: "flex", flexDirection: "column", maxHeight: 530 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+            <span style={{ fontWeight: 600, fontSize: 18 }}>Contacts ({contacts.length})</span>
             <button type="button" className="btn" onClick={onRefreshContacts}>
-              <RefreshCw size={12} /> Sync
+              <RefreshCw size={14} /> Sync
             </button>
           </div>
-          <div style={{ position: "relative", marginBottom: 10 }}>
-            <Search size={13} style={{ position: "absolute", left: 10, top: 8, color: "var(--text-muted)" }} />
+          <div style={{ position: "relative", marginBottom: 12 }}>
+            <Search size={16} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
             <input
-              className="input"
-              style={{ paddingLeft: 30 }}
-              placeholder="Search contacts..."
+              className="input input-search"
+              placeholder="Search contacts…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
           <div style={{ overflowY: "auto", flex: 1 }}>
             {filteredContacts.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: 24, textAlign: "center" }}>
-                No contacts loaded. Grant Contacts permission on Android and click Sync.
+              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)", padding: 28, textAlign: "center" }}>
+                No matching contacts. Ensure Contacts permission is enabled on Android and click Sync.
               </div>
             ) : (
-              <div className="apple-group" style={{ background: "var(--bg-elevated)" }}>
+              <GroupedList style={{ background: "var(--bg-elevated)", boxShadow: "none" }}>
                 {filteredContacts.map((c) => (
-                  <div key={c.id} className="apple-row" style={{ padding: "8px 12px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <GroupedRow key={c.id} hover>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                       <div
                         style={{
-                          width: 30,
-                          height: 30,
+                          width: 38,
+                          height: 38,
                           borderRadius: "50%",
                           background: "var(--apple-fill)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
                           fontWeight: 600,
-                          fontSize: 12,
-                          color: "var(--text-secondary)",
+                          fontSize: 15,
+                          color: "var(--apple-label)",
                           flexShrink: 0,
                         }}
                       >
                         {c.displayName.charAt(0).toUpperCase()}
                       </div>
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <div style={{ fontWeight: 600, fontSize: 15.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                           {c.displayName}
                         </div>
-                        <div className="mono tabular" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>
                           {c.phoneNumbers[0]?.number ?? "No number"}
                         </div>
                       </div>
@@ -381,73 +377,74 @@ export function PhonePage({
                         className="btn"
                         onClick={() => onCallAction({ type: "dial", number: c.phoneNumbers[0]!.number })}
                       >
-                        <Phone size={12} /> Call
+                        <Phone size={15} /> Call
                       </button>
                     )}
-                  </div>
+                  </GroupedRow>
                 ))}
-              </div>
+              </GroupedList>
             )}
           </div>
         </div>
       </div>
 
-      {/* P2P VoIP + Cellular Platform Boundary Group */}
-      <div className="apple-group">
-        <div className="apple-row" style={{ padding: "12px 14px", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: 7,
-                background: "var(--apple-blue)",
-                color: "#fff",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
+      {/* Collapsible Cellular Audio Boundary & P2P VoIP */}
+      <DisclosureSection
+        title="Voice Options & Platform Call Limits"
+        subtitle={voipActive ? "P2P VoIP Audio Active" : "Cellular SIM calling & WebRTC peer audio"}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <span className="apple-icon-badge" style={{ background: "var(--apple-blue)" }}>
+                <Radio size={17} />
+              </span>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 15.5 }}>
+                  BridgeOS Peer-to-Peer VoIP Audio
+                </div>
+                <div style={{ fontSize: 14, color: "var(--apple-label-2)" }}>
+                  Two-way Mac ↔ Android app microphone & speaker stream over remote WebRTC (separate from carrier SIM calls).
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`btn ${voipActive ? "btn-danger" : "btn-primary"}`}
+              disabled={!isWebRtc}
+              onClick={() => onToggleVoip(!voipActive)}
             >
-              <Radio size={14} />
-            </span>
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 13 }}>
-                BridgeOS P2P VoIP Audio (WebRTC · Separate from SIM Calling)
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                Peer-to-peer Mac ↔ Android microphone & speaker channel over WebRTC. Does not carry carrier SIM audio.
-              </div>
-            </div>
+              {voipActive ? "Stop VoIP Audio" : isWebRtc ? "Start VoIP Audio" : "Requires Remote WebRTC"}
+            </button>
           </div>
-          <button
-            type="button"
-            className={`btn ${voipActive ? "btn-danger" : "btn-primary"}`}
-            disabled={!isWebRtc}
-            onClick={() => onToggleVoip(!voipActive)}
-          >
-            {voipActive ? "Stop VoIP Audio" : isWebRtc ? "Start VoIP Audio" : "Connect Remote WebRTC First"}
-          </button>
-        </div>
 
-        <div className="apple-row" style={{ padding: "11px 14px", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "flex-start", gap: 10, fontSize: 12, color: "var(--text-secondary)" }}>
-            <Info size={15} color="var(--apple-orange)" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>Cellular SIM Control vs Audio Boundary:</strong>{" "}
+          <div
+            style={{
+              padding: "12px 14px",
+              borderRadius: 10,
+              background: "var(--bg-elevated)",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ fontSize: 14, color: "var(--apple-label-2)", flex: 1 }}>
+              <strong>Carrier Audio Note:</strong>{" "}
               {activeCall?.dialerRoleHeld
-                ? "BridgeOS Default Dialer active (InCallService signaling)."
-                : "Companion Telecom Fallback active (answer, reject, end, mute, and speaker control work even with Google/MIUI Dialer)."}{" "}
+                ? "BridgeOS Default Dialer active."
+                : "Companion Telecom Fallback controls answer, reject, end, mute, and speakerphone."}{" "}
               {activeCall?.cellularAudioNote ||
-                "Android restricts third-party raw cellular VOICE_CALL audio (EX_SECURITY), and macOS lacks public HFP-HF APIs."}
+                "Android restricts third-party raw carrier VOICE_CALL audio capture, and macOS lacks public HFP-HF APIs."}
             </div>
+            <button type="button" className="btn" onClick={onRefreshCallStatus}>
+              <RefreshCw size={14} /> Sync Call State
+            </button>
           </div>
-          <button type="button" className="btn" onClick={onRefreshCallStatus} style={{ flexShrink: 0 }}>
-            <RefreshCw size={12} /> Sync Call State
-          </button>
         </div>
-      </div>
-    </div>
+      </DisclosureSection>
+    </>
   );
 }
 
@@ -460,114 +457,125 @@ interface CallsPageProps {
 
 export function CallsPage({ connected, callLogs, onRefreshLogs, onDialNumber }: CallsPageProps) {
   const [filter, setFilter] = useState<"all" | "missed" | "incoming" | "outgoing">("all");
+  const [search, setSearch] = useState("");
 
   if (!connected) {
     return (
-      <div className="card empty-state">Connect your Android phone to view recent call history.</div>
+      <>
+        <PageHeader title="Calls" subtitle="Recent call history synced from your phone" />
+        <EmptyStateCard
+          icon={<Phone size={34} />}
+          title="Phone Not Connected"
+          description="Connect your Android phone from Home to view your recent calls."
+        />
+      </>
     );
   }
 
   const visibleLogs = callLogs.filter((c) => {
-    if (filter === "all") return true;
-    return c.direction.toLowerCase() === filter;
+    const matchesDir = filter === "all" || c.direction.toLowerCase() === filter;
+    const q = search.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      (c.contactName ?? "").toLowerCase().includes(q) ||
+      c.number.toLowerCase().includes(q);
+    return matchesDir && matchesSearch;
   });
 
   const renderDirectionIcon = (direction: string) => {
     const dir = direction.toLowerCase();
-    if (dir === "missed") return <PhoneMissed size={14} color="var(--apple-red)" />;
-    if (dir === "incoming") return <ArrowDownLeft size={14} color="var(--apple-green)" />;
-    return <ArrowUpRight size={14} color="var(--apple-blue)" />;
+    if (dir === "missed") return <PhoneMissed size={17} color="var(--apple-red)" />;
+    if (dir === "incoming") return <ArrowDownLeft size={17} color="var(--apple-green-text)" />;
+    return <ArrowUpRight size={17} color="var(--apple-blue)" />;
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span style={{ fontWeight: 600, fontSize: 14 }}>Recent Calls ({visibleLogs.length})</span>
-          <div className="segmented">
-            <button
-              type="button"
-              className={`segmented-btn ${filter === "all" ? "active" : ""}`}
-              onClick={() => setFilter("all")}
-            >
-              All
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${filter === "missed" ? "active" : ""}`}
-              onClick={() => setFilter("missed")}
-            >
-              Missed
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${filter === "incoming" ? "active" : ""}`}
-              onClick={() => setFilter("incoming")}
-            >
-              Incoming
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${filter === "outgoing" ? "active" : ""}`}
-              onClick={() => setFilter("outgoing")}
-            >
-              Outgoing
+    <>
+      <PageHeader
+        title="Calls"
+        subtitle={`${visibleLogs.length} recent ${visibleLogs.length === 1 ? "call" : "calls"}`}
+        action={
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={{ position: "relative", width: 220 }}>
+              <Search size={15} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
+              <input
+                className="input input-search"
+                placeholder="Search calls…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+            <SegmentedControl
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: "All" },
+                { value: "missed", label: "Missed" },
+                { value: "incoming", label: "Incoming" },
+                { value: "outgoing", label: "Outgoing" },
+              ]}
+            />
+            <button type="button" className="btn" onClick={onRefreshLogs}>
+              <RefreshCw size={15} /> Refresh
             </button>
           </div>
-        </div>
-        <button type="button" className="btn" onClick={onRefreshLogs}>
-          <RefreshCw size={12} /> Refresh
-        </button>
-      </div>
+        }
+      />
 
       {visibleLogs.length === 0 ? (
-        <div className="card empty-state">
-          No recent calls synced yet. Grant Call Log permission on Android and refresh.
-        </div>
+        <EmptyStateCard
+          icon={<PhoneMissed size={34} />}
+          title="No Matching Calls"
+          description="No recent calls match this filter. Grant Call Log permission on Android and refresh if empty."
+        />
       ) : (
-        <div className="apple-group">
+        <GroupedList>
           {visibleLogs.map((entry) => {
             const isMissed = entry.direction.toLowerCase() === "missed";
             return (
-              <div key={entry.id} className="apple-row" style={{ padding: "10px 14px" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
+              <GroupedRow key={entry.id} hover>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
                   <div
                     style={{
-                      width: 32,
-                      height: 32,
+                      width: 38,
+                      height: 38,
                       borderRadius: "50%",
                       background: "var(--bg-elevated)",
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
+                      flexShrink: 0,
                     }}
                   >
                     {renderDirectionIcon(entry.direction)}
                   </div>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div
                       style={{
                         fontWeight: 600,
-                        fontSize: 13.5,
-                        color: isMissed ? "var(--apple-red)" : "var(--text-primary)",
+                        fontSize: 16,
+                        color: isMissed ? "var(--apple-red)" : "var(--apple-label)",
                       }}
                     >
                       {entry.contactName || entry.number}
                     </div>
-                    <div className="tabular" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {entry.direction.toUpperCase()} · {entry.durationSec}s ·{" "}
-                      {new Date(entry.timestamp).toLocaleString()}
+                    <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)", marginTop: 2 }}>
+                      {entry.direction.charAt(0).toUpperCase() + entry.direction.slice(1).toLowerCase()}
+                      {" · "}
+                      {entry.durationSec}s
+                      {" · "}
+                      {new Date(entry.timestamp).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
                     </div>
                   </div>
                 </div>
                 <button type="button" className="btn" onClick={() => onDialNumber(entry.number)}>
-                  <Phone size={12} /> Call back
+                  <Phone size={15} /> Call Back
                 </button>
-              </div>
+              </GroupedRow>
             );
           })}
-        </div>
+        </GroupedList>
       )}
-    </div>
+    </>
   );
 }

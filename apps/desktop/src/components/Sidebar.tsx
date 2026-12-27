@@ -99,8 +99,10 @@ export function Sidebar({
       <div className="brand-header">
         <div className="brand-badge">B</div>
         <div>
-          <div style={{ fontWeight: 600, fontSize: 13.5, letterSpacing: "-0.02em" }}>BridgeOS</div>
-          <div style={{ fontSize: 11, color: "var(--apple-label-2)" }}>Continuity</div>
+          <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: "-0.02em", lineHeight: 1.2 }}>
+            BridgeOS
+          </div>
+          <div style={{ fontSize: 13, color: "var(--apple-label-2)" }}>Continuity</div>
         </div>
       </div>
 
@@ -123,7 +125,7 @@ export function Sidebar({
                   className={`nav-item ${activeTab === item.id ? "active" : ""}`}
                   onClick={() => onSelectTab(item.id)}
                 >
-                  <Icon size={15} strokeWidth={1.8} />
+                  <Icon size={18} strokeWidth={1.85} />
                   <span>{item.label}</span>
                   {badge !== null && <span className="nav-badge">{badge}</span>}
                 </button>
@@ -137,20 +139,15 @@ export function Sidebar({
         style={{
           display: "flex",
           flexDirection: "column",
-          gap: 8,
-          paddingTop: 10,
+          gap: 10,
+          paddingTop: 14,
           borderTop: "1px solid var(--apple-sep)",
         }}
       >
         {scrcpyStatus?.running && (
           <div className={`pill ${mirrorHasPresentedFrame ? "ok" : "warn"}`} style={{ width: "100%" }}>
             <span
-              style={{
-                width: 6.5,
-                height: 6.5,
-                borderRadius: "50%",
-                background: mirrorHasPresentedFrame ? "var(--apple-green)" : "var(--apple-orange)",
-              }}
+              className={`status-dot ${mirrorHasPresentedFrame ? "green" : "amber"}`}
             />
             <span>
               {mirrorHasPresentedFrame
@@ -165,45 +162,37 @@ export function Sidebar({
           style={{ width: "100%", justifyContent: "flex-start" }}
         >
           <span
-            style={{
-              width: 6.5,
-              height: 6.5,
-              borderRadius: "50%",
-              flexShrink: 0,
-              background: isAuth
-                ? "var(--apple-green)"
-                : authState === "error"
-                  ? "var(--apple-red)"
-                  : "var(--apple-orange)",
-            }}
+            className={`status-dot ${
+              isAuth ? "green" : authState === "error" ? "red" : "amber"
+            }`}
           />
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {transportMode === "disconnected"
               ? adbConnected
-                ? "WS Offline · ADB Ready"
+                ? "USB Ready"
                 : "Disconnected"
               : authState === "error"
                 ? "Auth Required"
                 : authState !== "authenticated"
                   ? "Authenticating…"
                   : transportMode === "usb"
-                    ? "USB · Authenticated"
+                    ? "USB Connected"
                     : transportMode === "lan"
-                      ? "Wi-Fi · Authenticated"
+                      ? "Wi-Fi Connected"
                       : transportMode === "webrtc_direct"
-                        ? "WebRTC Direct · Auth"
-                        : "WebRTC Relay · Auth"}
+                        ? "Remote Connected"
+                        : "Relay Connected"}
           </span>
         </div>
 
         <button
           type="button"
-          className="btn btn-danger-soft"
+          className="btn btn-danger"
           style={{ justifyContent: "center", width: "100%" }}
           onClick={onEmergencyDisconnect}
           title="Immediately stop screen mirroring and sever all active transports"
         >
-          <Power size={13} strokeWidth={2} />
+          <Power size={15} strokeWidth={2} />
           <span>Emergency Disconnect</span>
         </button>
       </div>

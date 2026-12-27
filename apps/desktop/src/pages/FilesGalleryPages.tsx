@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -10,6 +11,8 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   List,
+  Maximize2,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -21,6 +24,14 @@ import {
   X,
 } from "lucide-react";
 import type { FileEntry, FileTransferState, MediaItem } from "@bridgeos/shared-types";
+import {
+  EmptyStateCard,
+  GroupedList,
+  PageHeader,
+  SectionHeading,
+  SegmentedControl,
+  SheetModal,
+} from "../components/ui/AppleUI";
 
 interface FilesPageProps {
   connected: boolean;
@@ -59,6 +70,8 @@ export function FilesPage({
 }: FilesPageProps) {
   const [filterText, setFilterText] = useState("");
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
+  const [sortBy, setSortBy] = useState<"name" | "modified" | "size">("name");
+  const [sortAsc, setSortAsc] = useState(true);
   const [newFolderName, setNewFolderName] = useState("");
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -70,30 +83,65 @@ export function FilesPage({
 
   if (!connected) {
     return (
-      <div className="card empty-state">
-        Connect your Android phone to browse shared storage and transfer files.
-      </div>
+      <>
+        <PageHeader title="Files" subtitle="Browse Android shared storage like Finder" />
+        <EmptyStateCard
+          icon={<Folder size={34} />}
+          title="Phone Not Connected"
+          description="Connect your Android phone from Home to browse folders and transfer files."
+        />
+      </>
     );
   }
 
   const segments = currentPath.split("/").filter(Boolean);
   const parentPath = "/" + segments.slice(0, -1).join("/");
-  const filtered = entries.filter((e) =>
-    e.name.toLowerCase().includes(filterText.toLowerCase()),
-  );
+  const filtered = entries
+    .filter((e) => e.name.toLowerCase().includes(filterText.toLowerCase()))
+    .sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      let cmp = 0;
+      if (sortBy === "modified") cmp = a.modifiedAt - b.modifiedAt;
+      else if (sortBy === "size") cmp = a.sizeBytes - b.sizeBytes;
+      else cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      return sortAsc ? cmp : -cmp;
+    });
+
+  const toggleSort = (col: "name" | "modified" | "size") => {
+    if (sortBy === col) setSortAsc((v) => !v);
+    else {
+      setSortBy(col);
+      setSortAsc(true);
+    }
+  };
 
   return (
-    <div
-      style={{ display: "flex", flexDirection: "column", gap: 14 }}
-      onClick={() => contextMenu && setContextMenu(null)}
-    >
-      {/* Finder Toolbar */}
+    <div onClick={() => contextMenu && setContextMenu(null)} style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <PageHeader
+        title="Files"
+        subtitle={`${filtered.length} items in ${currentPath === "/" ? "Phone Storage" : currentPath}`}
+        action={
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <button type="button" className="btn" onClick={() => setShowNewFolder((prev) => !prev)}>
+              <FolderPlus size={15} /> New Folder
+            </button>
+            <button type="button" className="btn" onClick={() => onNavigate(currentPath)}>
+              <RefreshCw size={15} /> Refresh
+            </button>
+            <button type="button" className="btn btn-primary btn-lg" onClick={onUploadPick}>
+              <Upload size={16} /> Upload from Mac
+            </button>
+          </div>
+        }
+      />
+
+      {/* Finder Breadcrumbs, Search & View Controls */}
       <div
         className="card"
         style={{
-          padding: "10px 12px",
+          padding: "12px 16px",
           display: "flex",
-          gap: 8,
+          gap: 12,
           alignItems: "center",
           flexWrap: "wrap",
         }}
@@ -103,30 +151,17 @@ export function FilesPage({
           className="btn"
           disabled={currentPath === "/"}
           onClick={() => onNavigate(parentPath || "/")}
-          title="Up"
         >
-          <ChevronLeft size={14} /> Up
+          <ChevronLeft size={16} /> Back
         </button>
 
-        {/* Clickable Finder Breadcrumbs */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 2,
-            flex: 1,
-            minWidth: 160,
-            overflowX: "auto",
-            fontSize: 12.5,
-            fontWeight: 500,
-          }}
-        >
+        <div style={{ display: "flex", alignItems: "center", gap: 3, flex: 1, minWidth: 180, overflowX: "auto" }}>
           <button
             type="button"
             className="btn"
             style={{
               background: currentPath === "/" ? "var(--apple-fill)" : "transparent",
-              padding: "3px 8px",
+              padding: "0 10px",
               fontWeight: 600,
             }}
             onClick={() => onNavigate("/")}
@@ -137,14 +172,14 @@ export function FilesPage({
             const targetPath = "/" + segments.slice(0, idx + 1).join("/");
             const isLast = idx === segments.length - 1;
             return (
-              <span key={targetPath} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-                <ChevronRight size={12} color="var(--text-muted)" />
+              <span key={targetPath} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <ChevronRight size={14} color="var(--apple-label-3)" />
                 <button
                   type="button"
                   className="btn"
                   style={{
                     background: isLast ? "var(--apple-fill)" : "transparent",
-                    padding: "3px 8px",
+                    padding: "0 10px",
                     fontWeight: isLast ? 600 : 500,
                   }}
                   onClick={() => onNavigate(targetPath)}
@@ -156,72 +191,33 @@ export function FilesPage({
           })}
         </div>
 
-        <div className="segmented">
-          <button
-            type="button"
-            className={`segmented-btn ${viewMode === "list" ? "active" : ""}`}
-            onClick={() => setViewMode("list")}
-            title="List View"
-            aria-label="List View"
-          >
-            <List size={13} />
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${viewMode === "grid" ? "active" : ""}`}
-            onClick={() => setViewMode("grid")}
-            title="Icon View"
-            aria-label="Icon View"
-          >
-            <LayoutGrid size={13} />
-          </button>
-        </div>
+        <SegmentedControl
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: "list", label: <List size={16} />, ariaLabel: "List View" },
+            { value: "grid", label: <LayoutGrid size={16} />, ariaLabel: "Icon View" },
+          ]}
+        />
 
-        <div style={{ position: "relative", width: 190 }}>
-          <Search size={12.5} style={{ position: "absolute", left: 10, top: 8, color: "var(--text-muted)" }} />
+        <div style={{ position: "relative", width: 220 }}>
+          <Search size={15} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
           <input
-            className="input"
-            style={{ paddingLeft: 28 }}
-            placeholder="Filter folder..."
+            className="input input-search"
+            placeholder="Filter folder…"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
           />
         </div>
-
-        <button
-          type="button"
-          className="btn"
-          onClick={() => setShowNewFolder((prev) => !prev)}
-          title="New Folder"
-        >
-          <FolderPlus size={13} /> New Folder
-        </button>
-
-        <button type="button" className="btn" onClick={() => onNavigate(currentPath)}>
-          <RefreshCw size={13} /> Refresh
-        </button>
-
-        <button type="button" className="btn btn-primary" onClick={onUploadPick}>
-          <Upload size={13} /> Upload from Mac
-        </button>
       </div>
 
-      {/* Collapsible New Folder Bar */}
       {showNewFolder && (
-        <div
-          className="card"
-          style={{
-            padding: "10px 14px",
-            display: "flex",
-            gap: 8,
-            alignItems: "center",
-          }}
-        >
-          <FolderPlus size={15} color="var(--apple-blue)" />
+        <div className="card" style={{ padding: "14px 18px", display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <FolderPlus size={18} color="var(--apple-blue)" />
           <input
             className="input"
-            style={{ maxWidth: 280 }}
-            placeholder="New folder name..."
+            style={{ maxWidth: 320 }}
+            placeholder="New folder name…"
             value={newFolderName}
             autoFocus
             onChange={(e) => setNewFolderName(e.target.value)}
@@ -251,7 +247,7 @@ export function FilesPage({
         </div>
       )}
 
-      {/* Finder List / Icon Surface */}
+      {/* Finder List / Icon Canvas */}
       <div className="card" style={{ padding: 0, overflow: "hidden" }}>
         {filtered.length === 0 ? (
           <div className="empty-state">No files or folders in {currentPath}.</div>
@@ -260,21 +256,40 @@ export function FilesPage({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "1fr 170px 92px 210px",
-                gap: 8,
-                padding: "8px 14px",
-                fontSize: 11,
+                gridTemplateColumns: "1fr 190px 104px 236px",
+                gap: 10,
+                padding: "11px 18px",
+                fontSize: 13.5,
                 fontWeight: 600,
-                color: "var(--text-muted)",
-                borderBottom: "1px solid var(--border-subtle)",
+                color: "var(--apple-label-2)",
+                borderBottom: "1px solid var(--apple-sep)",
                 background: "var(--bg-elevated)",
               }}
             >
-              <span>Name</span>
-              <span>Date Modified</span>
-              <span>Size</span>
+              <button
+                type="button"
+                onClick={() => toggleSort("name")}
+                style={{ background: "none", border: "none", color: "inherit", fontWeight: 600, display: "flex", alignItems: "center", gap: 5, cursor: "pointer", padding: 0, textAlign: "left" }}
+              >
+                Name <ArrowUpDown size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleSort("modified")}
+                style={{ background: "none", border: "none", color: "inherit", fontWeight: 600, display: "flex", alignItems: "center", gap: 5, cursor: "pointer", padding: 0, textAlign: "left" }}
+              >
+                Date Modified <ArrowUpDown size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleSort("size")}
+                style={{ background: "none", border: "none", color: "inherit", fontWeight: 600, display: "flex", alignItems: "center", gap: 5, cursor: "pointer", padding: 0, textAlign: "left" }}
+              >
+                Size <ArrowUpDown size={13} />
+              </button>
               <span style={{ textAlign: "right" }}>Actions</span>
             </div>
+
             <div>
               {filtered.map((entry, idx) => {
                 const isSelected = selectedId === entry.id;
@@ -284,11 +299,11 @@ export function FilesPage({
                     className={`finder-row ${idx % 2 === 1 ? "striped" : ""}`}
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 170px 92px 210px",
-                      gap: 8,
+                      gridTemplateColumns: "1fr 190px 104px 236px",
+                      gap: 10,
                       alignItems: "center",
-                      padding: "7px 14px",
-                      fontSize: 12.5,
+                      minHeight: 50,
+                      padding: "8px 18px",
                       background: isSelected ? "var(--apple-blue-tint)" : undefined,
                     }}
                     onClick={() => setSelectedId(entry.id)}
@@ -304,10 +319,10 @@ export function FilesPage({
                       style={{
                         display: "flex",
                         alignItems: "center",
-                        gap: 9,
+                        gap: 11,
                         background: "none",
                         border: "none",
-                        color: "var(--text-primary)",
+                        color: "var(--apple-label)",
                         cursor: entry.isDirectory ? "pointer" : "default",
                         textAlign: "left",
                         minWidth: 0,
@@ -316,13 +331,14 @@ export function FilesPage({
                       onClick={() => entry.isDirectory && onNavigate(entry.path)}
                     >
                       {entry.isDirectory ? (
-                        <Folder size={16} color="var(--apple-blue)" fill="var(--apple-blue-tint)" style={{ flexShrink: 0 }} />
+                        <Folder size={20} color="var(--apple-blue)" fill="var(--apple-blue-tint)" style={{ flexShrink: 0 }} />
                       ) : (
-                        <FileIcon size={16} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                        <FileIcon size={19} color="var(--apple-label-2)" style={{ flexShrink: 0 }} />
                       )}
                       <span
                         style={{
                           fontWeight: 500,
+                          fontSize: 15,
                           whiteSpace: "nowrap",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
@@ -332,21 +348,21 @@ export function FilesPage({
                       </span>
                     </button>
 
-                    <span className="tabular" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    <span className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>
                       {new Date(entry.modifiedAt).toLocaleString([], {
                         dateStyle: "short",
                         timeStyle: "short",
                       })}
                     </span>
 
-                    <span className="tabular" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    <span className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>
                       {entry.isDirectory ? "—" : formatFileSize(entry.sizeBytes)}
                     </span>
 
-                    <div style={{ display: "flex", gap: 5, justifyContent: "flex-end" }}>
+                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
                       {!entry.isDirectory && (
                         <button type="button" className="btn" onClick={() => onDownload(entry)}>
-                          <Download size={12} /> Download
+                          <Download size={14} /> Download
                         </button>
                       )}
                       <button
@@ -360,10 +376,9 @@ export function FilesPage({
                         type="button"
                         className="btn"
                         onClick={() => setConfirmDelete(entry)}
-                        title="Delete"
                         aria-label={`Delete ${entry.name}`}
                       >
-                        <Trash2 size={12} color="var(--apple-red)" />
+                        <Trash2 size={14} color="var(--apple-red)" />
                       </button>
                     </div>
                   </div>
@@ -374,10 +389,10 @@ export function FilesPage({
         ) : (
           <div
             style={{
-              padding: 14,
+              padding: 18,
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(124px, 1fr))",
-              gap: 10,
+              gridTemplateColumns: "repeat(auto-fill, minmax(146px, 1fr))",
+              gap: 12,
             }}
           >
             {filtered.map((entry) => {
@@ -399,28 +414,28 @@ export function FilesPage({
                     display: "flex",
                     flexDirection: "column",
                     alignItems: "center",
-                    gap: 6,
-                    padding: "12px 8px",
-                    borderRadius: 10,
-                    border: "1px solid transparent",
+                    gap: 8,
+                    padding: "14px 10px",
+                    borderRadius: 12,
+                    border: "none",
                     background: isSelected ? "var(--apple-blue-tint)" : "transparent",
-                    color: "var(--text-primary)",
+                    color: "var(--apple-label)",
                     cursor: "pointer",
                     fontFamily: "inherit",
                   }}
                 >
                   {entry.isDirectory ? (
-                    <Folder size={40} color="var(--apple-blue)" fill="var(--apple-blue-tint)" />
+                    <Folder size={46} color="var(--apple-blue)" fill="var(--apple-blue-tint)" />
                   ) : (
-                    <FileIcon size={38} color="var(--text-secondary)" />
+                    <FileIcon size={44} color="var(--apple-label-2)" />
                   )}
                   <span
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 13.5,
                       fontWeight: 500,
                       textAlign: "center",
                       wordBreak: "break-word",
-                      lineHeight: 1.3,
+                      lineHeight: 1.35,
                       maxWidth: "100%",
                     }}
                   >
@@ -433,13 +448,14 @@ export function FilesPage({
         )}
       </div>
 
-      {/* Finder Copy / Transfer Queue */}
+      {/* Transfer Queue */}
       {transfers.length > 0 && (
         <div>
-          <div className="apple-section-title">
-            Transfer Progress ({transfers.length}) · SHA-256 Verified
-          </div>
-          <div className="apple-group">
+          <SectionHeading
+            title={`File Transfers (${transfers.length})`}
+            subtitle="SHA-256 verified peer transfers"
+          />
+          <GroupedList>
             {transfers.map((t) => {
               const pct =
                 t.totalBytes > 0
@@ -449,45 +465,43 @@ export function FilesPage({
                 <div
                   key={t.transferId}
                   style={{
-                    padding: "11px 14px",
+                    padding: "14px 18px",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 6,
-                    borderBottom: "1px solid var(--border-subtle)",
+                    gap: 8,
+                    borderBottom: "1px solid var(--apple-sep)",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 14.5 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                       <strong>{t.direction === "upload" ? "↑" : "↓"} {t.fileName}</strong>
-                      <span className="pill" style={{ fontSize: 10, padding: "1px 7px" }}>
-                        {t.status}
-                      </span>
+                      <span className="pill">{t.status}</span>
                     </div>
-                    <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
-                      <span className="mono tabular" style={{ fontSize: 11 }}>{pct}%</span>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      <span className="tabular" style={{ fontSize: 14, fontWeight: 600 }}>{pct}%</span>
                       {t.status === "active" && (
                         <button type="button" className="btn" onClick={() => onTransferAction(t.transferId, "pause")}>
-                          <Pause size={12} />
+                          <Pause size={14} />
                         </button>
                       )}
                       {t.status === "paused" && (
                         <button type="button" className="btn" onClick={() => onTransferAction(t.transferId, "resume")}>
-                          <Play size={12} />
+                          <Play size={14} />
                         </button>
                       )}
                       {t.status === "failed" && (
                         <button type="button" className="btn" onClick={() => onTransferAction(t.transferId, "retry")}>
-                          <RotateCcw size={12} />
+                          <RotateCcw size={14} />
                         </button>
                       )}
                       {(t.status === "active" || t.status === "paused" || t.status === "queued") && (
                         <button type="button" className="btn" onClick={() => onTransferAction(t.transferId, "cancel")}>
-                          <X size={12} />
+                          <X size={14} />
                         </button>
                       )}
                     </div>
                   </div>
-                  <div style={{ height: 4, borderRadius: 99, background: "var(--apple-fill)", overflow: "hidden" }}>
+                  <div style={{ height: 6, borderRadius: 99, background: "var(--apple-fill)", overflow: "hidden" }}>
                     <div
                       style={{
                         width: `${pct}%`,
@@ -497,25 +511,25 @@ export function FilesPage({
                     />
                   </div>
                   {t.sha256Actual && (
-                    <div className="mono" style={{ fontSize: 10, color: "var(--apple-green)" }}>
+                    <div className="mono" style={{ fontSize: 13, color: "var(--apple-green-text)" }}>
                       SHA-256 verified: {t.sha256Actual}
                     </div>
                   )}
                   {t.errorMessage && (
-                    <div style={{ fontSize: 11, color: "var(--apple-red)" }}>{t.errorMessage}</div>
+                    <div style={{ fontSize: 13.5, color: "var(--apple-red)" }}>{t.errorMessage}</div>
                   )}
                 </div>
               );
             })}
-          </div>
+          </GroupedList>
         </div>
       )}
 
-      {/* Native macOS Finder Context Menu */}
+      {/* Context Menu */}
       {contextMenu && (
         <div
           className="context-menu"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 200), top: Math.min(contextMenu.y, window.innerHeight - 160) }}
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 210), top: Math.min(contextMenu.y, window.innerHeight - 170) }}
           onClick={(e) => e.stopPropagation()}
         >
           {contextMenu.entry.isDirectory ? (
@@ -527,7 +541,7 @@ export function FilesPage({
                 setContextMenu(null);
               }}
             >
-              <Folder size={13} /> Open Folder
+              <Folder size={15} /> Open Folder
             </button>
           ) : (
             <button
@@ -538,7 +552,7 @@ export function FilesPage({
                 setContextMenu(null);
               }}
             >
-              <Download size={13} /> Download to Mac
+              <Download size={15} /> Download to Mac
             </button>
           )}
           <button
@@ -549,7 +563,7 @@ export function FilesPage({
               setContextMenu(null);
             }}
           >
-            <Pencil size={13} /> Rename…
+            <Pencil size={15} /> Rename…
           </button>
           <button
             type="button"
@@ -559,47 +573,45 @@ export function FilesPage({
               setContextMenu(null);
             }}
           >
-            <Trash2 size={13} /> Delete…
+            <Trash2 size={15} /> Delete…
           </button>
         </div>
       )}
 
-      {/* Native macOS Sheet for Delete Confirmation */}
-      {confirmDelete && (
-        <div className="sheet-backdrop" onClick={() => setConfirmDelete(null)}>
-          <div className="sheet-panel" onClick={(e) => e.stopPropagation()} style={{ width: 380 }}>
-            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 6 }}>
-              Move “{confirmDelete.name}” to Trash?
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 16 }}>
-              This deletes the item directly on your Android device storage and cannot be undone.
-            </div>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              <button type="button" className="btn" onClick={() => setConfirmDelete(null)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => {
-                  onDelete(confirmDelete);
-                  setConfirmDelete(null);
-                }}
-              >
-                Delete Permanently
-              </button>
-            </div>
+      <SheetModal
+        open={Boolean(confirmDelete)}
+        onClose={() => setConfirmDelete(null)}
+        title={`Delete “${confirmDelete?.name ?? ""}”?`}
+        subtitle="This removes the item permanently from your Android device storage."
+        width={420}
+      >
+        {confirmDelete && (
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setConfirmDelete(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                onDelete(confirmDelete);
+                setConfirmDelete(null);
+              }}
+            >
+              Delete Permanently
+            </button>
           </div>
-        </div>
-      )}
+        )}
+      </SheetModal>
 
-      {/* Native macOS Sheet for Rename */}
-      {renaming && (
-        <div className="sheet-backdrop" onClick={() => setRenaming(null)}>
-          <div className="sheet-panel" onClick={(e) => e.stopPropagation()} style={{ width: 400 }}>
-            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 10 }}>
-              Rename “{renaming.entry.name}”
-            </div>
+      <SheetModal
+        open={Boolean(renaming)}
+        onClose={() => setRenaming(null)}
+        title={`Rename “${renaming?.entry.name ?? ""}”`}
+        width={440}
+      >
+        {renaming && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <input
               className="input"
               autoFocus
@@ -612,7 +624,7 @@ export function FilesPage({
                 }
               }}
             />
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>
+            <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
               <button type="button" className="btn" onClick={() => setRenaming(null)}>
                 Cancel
               </button>
@@ -628,8 +640,8 @@ export function FilesPage({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </SheetModal>
     </div>
   );
 }
@@ -654,12 +666,18 @@ export function GalleryPage({
   const [filterKind, setFilterKind] = useState<"all" | "image" | "video">("all");
   const [albumFilter, setAlbumFilter] = useState<string>("all");
   const [selected, setSelected] = useState<MediaItem | null>(null);
+  const [fullscreenPreview, setFullscreenPreview] = useState(false);
 
   if (!connected) {
     return (
-      <div className="card empty-state">
-        Connect your Android phone to browse photos, albums, and videos.
-      </div>
+      <>
+        <PageHeader title="Gallery" subtitle="Photos, albums, and videos from your phone" />
+        <EmptyStateCard
+          icon={<ImageIcon size={34} />}
+          title="Phone Not Connected"
+          description="Connect your Android phone from Home to browse photos and videos."
+        />
+      </>
     );
   }
 
@@ -671,73 +689,53 @@ export function GalleryPage({
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Apple Photos Toolbar */}
-      <div
-        className="card"
-        style={{
-          padding: "10px 14px",
-          display: "flex",
-          gap: 10,
-          alignItems: "center",
-          flexWrap: "wrap",
-        }}
-      >
-        <div className="segmented">
-          <button
-            type="button"
-            className={`segmented-btn ${filterKind === "all" ? "active" : ""}`}
-            onClick={() => setFilterKind("all")}
-          >
-            All ({items.length})
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${filterKind === "image" ? "active" : ""}`}
-            onClick={() => setFilterKind("image")}
-          >
-            Photos
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${filterKind === "video" ? "active" : ""}`}
-            onClick={() => setFilterKind("video")}
-          >
-            Videos
-          </button>
-        </div>
+    <>
+      <PageHeader
+        title="Gallery"
+        subtitle={`${visible.length} ${visible.length === 1 ? "item" : "items"}`}
+        action={
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <SegmentedControl
+              value={filterKind}
+              onChange={setFilterKind}
+              options={[
+                { value: "all", label: `All (${items.length})` },
+                { value: "image", label: "Photos" },
+                { value: "video", label: "Videos" },
+              ]}
+            />
+            <select
+              className="input"
+              style={{ width: 200 }}
+              value={albumFilter}
+              onChange={(e) => setAlbumFilter(e.target.value)}
+            >
+              <option value="all">All Albums</option>
+              {albums.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn" onClick={onRefreshGallery}>
+              <RefreshCw size={15} /> Refresh
+            </button>
+          </div>
+        }
+      />
 
-        <select
-          className="input"
-          style={{ width: 200, marginLeft: "auto" }}
-          value={albumFilter}
-          onChange={(e) => setAlbumFilter(e.target.value)}
-        >
-          <option value="all">All Albums</option>
-          {albums.map((a) => (
-            <option key={a} value={a}>
-              {a}
-            </option>
-          ))}
-        </select>
-        <button type="button" className="btn" onClick={onRefreshGallery}>
-          <RefreshCw size={13} /> Refresh
-        </button>
-      </div>
-
-      {/* Photos Darkroom Quick Look Preview */}
       {selected && (
-        <div className="card" style={{ padding: 14 }}>
-          <div style={{ display: "flex", gap: 18, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="card" style={{ padding: 20 }}>
+          <div style={{ display: "flex", gap: 22, alignItems: "center", flexWrap: "wrap" }}>
             <div
               style={{
                 background: "#090a0d",
-                borderRadius: 10,
-                padding: 8,
+                borderRadius: 12,
+                padding: 10,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                minWidth: 260,
+                minWidth: 280,
               }}
             >
               {previewDataById[selected.id]?.mimeType.startsWith("video/") ? (
@@ -745,7 +743,7 @@ export function GalleryPage({
                   src={previewDataById[selected.id]!.dataUrl}
                   controls
                   autoPlay
-                  style={{ maxHeight: 280, maxWidth: 440, borderRadius: 6 }}
+                  style={{ maxHeight: 320, maxWidth: 480, borderRadius: 8 }}
                 />
               ) : (
                 (previewDataById[selected.id]?.dataUrl || selected.thumbnailB64) && (
@@ -755,26 +753,29 @@ export function GalleryPage({
                       `data:image/jpeg;base64,${selected.thumbnailB64}`
                     }
                     alt={selected.name}
-                    style={{ maxHeight: 280, maxWidth: 400, borderRadius: 6, objectFit: "contain" }}
+                    style={{ maxHeight: 320, maxWidth: 460, borderRadius: 8, objectFit: "contain" }}
                   />
                 )
               )}
             </div>
-            <div style={{ flex: 1, minWidth: 220 }}>
-              <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: "-0.02em" }}>
+            <div style={{ flex: 1, minWidth: 240 }}>
+              <div style={{ fontWeight: 700, fontSize: 19, letterSpacing: "-0.02em" }}>
                 {selected.name}
               </div>
-              <div className="tabular" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
-                {selected.albumName} · {selected.width}×{selected.height} ·{" "}
+              <div className="tabular" style={{ fontSize: 14.5, color: "var(--apple-label-2)", marginTop: 6 }}>
+                Album: {selected.albumName} · {selected.width}×{selected.height} ·{" "}
                 {(selected.sizeBytes / (1024 * 1024)).toFixed(2)} MB
                 {selected.durationMs ? ` · ${Math.round(selected.durationMs / 1000)}s` : ""}
               </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
                 <button type="button" className="btn" onClick={() => onRequestPreview(selected)}>
                   Load {selected.mediaType === "video" ? "Video Stream" : "Full Preview"}
                 </button>
+                <button type="button" className="btn" onClick={() => setFullscreenPreview(true)}>
+                  <Maximize2 size={15} /> Fullscreen
+                </button>
                 <button type="button" className="btn btn-primary" onClick={() => onDownloadMedia(selected)}>
-                  <Download size={13} /> Download Original to Mac
+                  <Download size={15} /> Download Original to Mac
                 </button>
                 <button type="button" className="btn" onClick={() => setSelected(null)}>
                   Close Preview
@@ -785,11 +786,12 @@ export function GalleryPage({
         </div>
       )}
 
-      {/* Apple Photos Tight Aspect Grid */}
       {visible.length === 0 ? (
-        <div className="card empty-state">
-          No media items synced yet. Grant Media permissions on Android and click Refresh.
-        </div>
+        <EmptyStateCard
+          icon={<ImageIcon size={34} />}
+          title="No Photos or Videos"
+          description="Grant Media permissions on Android and click Refresh to view your library."
+        />
       ) : (
         <div className="photos-grid">
           {visible.map((item) => {
@@ -800,8 +802,8 @@ export function GalleryPage({
                 type="button"
                 className="photos-tile"
                 style={{
-                  outline: isSelected ? "2.5px solid var(--apple-blue)" : "none",
-                  outlineOffset: 1,
+                  outline: isSelected ? "3px solid var(--apple-blue)" : "none",
+                  outlineOffset: 2,
                 }}
                 onClick={() => {
                   setSelected(item);
@@ -824,12 +826,12 @@ export function GalleryPage({
                       flexDirection: "column",
                       alignItems: "center",
                       justifyContent: "center",
-                      gap: 4,
-                      color: "var(--text-muted)",
+                      gap: 6,
+                      color: "var(--apple-label-2)",
                     }}
                   >
-                    {item.mediaType === "video" ? <Film size={22} /> : <ImageIcon size={22} />}
-                    <span style={{ fontSize: 10 }}>{item.mediaType.toUpperCase()}</span>
+                    {item.mediaType === "video" ? <Film size={26} /> : <ImageIcon size={26} />}
+                    <span style={{ fontSize: 13 }}>{item.mediaType.toUpperCase()}</span>
                   </div>
                 )}
 
@@ -838,13 +840,13 @@ export function GalleryPage({
                     className="tabular"
                     style={{
                       position: "absolute",
-                      right: 6,
-                      bottom: 6,
-                      background: "rgba(0,0,0,0.65)",
+                      right: 8,
+                      bottom: 8,
+                      background: "rgba(0,0,0,0.68)",
                       color: "#fff",
-                      fontSize: 10,
+                      fontSize: 13,
                       fontWeight: 600,
-                      padding: "2px 6px",
+                      padding: "2px 8px",
                       borderRadius: 999,
                       backdropFilter: "blur(6px)",
                     }}
@@ -861,6 +863,51 @@ export function GalleryPage({
           })}
         </div>
       )}
-    </div>
+
+      {/* Fullscreen Lightbox Modal */}
+      {fullscreenPreview && selected && (
+        <div
+          className="sheet-backdrop"
+          style={{ background: "rgba(0,0,0,0.88)" }}
+          onClick={() => setFullscreenPreview(false)}
+        >
+          <div
+            style={{
+              maxWidth: "92vw",
+              maxHeight: "90vh",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 14,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", color: "#fff" }}>
+              <span style={{ fontSize: 16, fontWeight: 600 }}>{selected.name}</span>
+              <button type="button" className="btn" onClick={() => setFullscreenPreview(false)}>
+                <Minimize2 size={15} /> Close
+              </button>
+            </div>
+            {previewDataById[selected.id]?.mimeType.startsWith("video/") ? (
+              <video
+                src={previewDataById[selected.id]!.dataUrl}
+                controls
+                autoPlay
+                style={{ maxWidth: "90vw", maxHeight: "78vh", borderRadius: 12 }}
+              />
+            ) : (
+              <img
+                src={
+                  previewDataById[selected.id]?.dataUrl ??
+                  `data:image/jpeg;base64,${selected.thumbnailB64}`
+                }
+                alt={selected.name}
+                style={{ maxWidth: "90vw", maxHeight: "78vh", borderRadius: 12, objectFit: "contain" }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </>
   );
 }

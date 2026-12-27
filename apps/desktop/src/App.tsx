@@ -1433,19 +1433,23 @@ export function App() {
               </span>
             )}
             {adbDevices.some((d) => d.state === "device") && (
-              <span className="pill ok">USB ADB Ready</span>
+              <span className="pill ok">USB Ready</span>
             )}
             {scrcpyStatus?.running && (
               <span className={`pill ${decodedMetrics?.hasFirstFrame ? "ok" : "warn"}`}>
                 {decodedMetrics?.hasFirstFrame
                   ? `Mirror Live · ${decodedMetrics.renderedFps} FPS`
-                  : "Mirror Initializing…"}
+                  : "Mirror Starting…"}
               </span>
             )}
             <span className={`pill ${connected ? "ok" : "warn"}`}>
               <span className={`status-dot ${connected ? "green" : "amber"}`} />
               {connected
-                ? `Connected · ${transportMode.toUpperCase()}`
+                ? transportMode === "usb"
+                  ? "Connected · USB"
+                  : transportMode === "lan"
+                    ? "Connected · Wi-Fi"
+                    : "Connected · Remote"
                 : transportMode !== "disconnected"
                   ? `${transportMode.toUpperCase()} · ${authFailureCode ?? authState}`
                   : "Offline"}
@@ -1454,6 +1458,7 @@ export function App() {
         </header>
 
         <div className="page-scroll">
+          <div className="page-container">
           {activeTab === "home" && (
             <HomePage
               identity={identity}
@@ -1720,6 +1725,7 @@ export function App() {
               }}
             />
           )}
+          </div>
         </div>
       </main>
     </div>

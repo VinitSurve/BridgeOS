@@ -36,6 +36,7 @@ Thumbs.db
 *.p12
 *.mobileprovision
 
-# Temporary test artifacts
+# Temporary test artifacts & local verification screenshots
 coverage/
 .vitest-cache/
+screenshots/

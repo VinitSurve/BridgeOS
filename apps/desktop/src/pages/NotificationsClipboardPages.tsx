@@ -10,6 +10,13 @@ import {
   Shield,
 } from "lucide-react";
 import type { AndroidNotificationItem, ClipboardItem } from "@bridgeos/shared-types";
+import {
+  EmptyStateCard,
+  GroupedList,
+  GroupedRow,
+  PageHeader,
+  SectionHeading,
+} from "../components/ui/AppleUI";
 
 interface NotificationsPageProps {
   connected: boolean;
@@ -26,73 +33,72 @@ export function NotificationsPage({
 }: NotificationsPageProps) {
   if (!connected) {
     return (
-      <div className="card empty-state">
-        Connect your Android phone to view and dismiss live notifications.
-      </div>
+      <>
+        <PageHeader
+          title="Notifications"
+          subtitle="Live notifications mirrored from your Android phone"
+        />
+        <EmptyStateCard
+          icon={<Bell size={34} />}
+          title="Phone Not Connected"
+          description="Connect your Android phone from Home to view and dismiss live notifications."
+        />
+      </>
     );
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontWeight: 600, fontSize: 14 }}>
-            Notification Center ({notifications.length})
-          </span>
-        </div>
-        <button type="button" className="btn" onClick={onRefresh}>
-          <RefreshCw size={12} /> Sync Active
-        </button>
-      </div>
+    <>
+      <PageHeader
+        title="Notifications"
+        subtitle={`${notifications.length} active ${notifications.length === 1 ? "notification" : "notifications"}`}
+        action={
+          <button type="button" className="btn" onClick={onRefresh}>
+            <RefreshCw size={15} /> Sync Active
+          </button>
+        }
+      />
 
       {notifications.length === 0 ? (
-        <div className="card empty-state">
-          <BellOff size={24} style={{ marginBottom: 8, opacity: 0.6 }} />
-          <div>No active Android notifications. Ensure Notification Access is enabled on Android.</div>
-        </div>
+        <EmptyStateCard
+          icon={<BellOff size={34} />}
+          title="No Active Notifications"
+          description="You are caught up. Ensure Notification Access is enabled in BridgeOS on Android to mirror new alerts automatically."
+        />
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {notifications.map((n) => (
             <div
               key={n.key}
               className="card"
               style={{
-                padding: "12px 14px",
+                padding: "16px 20px",
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "flex-start",
-                gap: 12,
+                gap: 16,
               }}
             >
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 11, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 14, minWidth: 0 }}>
                 <div
-                  style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: 8,
-                    background: "var(--apple-blue-tint)",
-                    color: "var(--apple-blue)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                    marginTop: 1,
-                  }}
+                  className="apple-icon-badge"
+                  style={{ width: 40, height: 40, borderRadius: 11, background: "var(--apple-blue)" }}
                 >
-                  <Bell size={15} />
+                  <Bell size={19} />
                 </div>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-muted)" }}>
-                    <span style={{ fontWeight: 700, color: "var(--text-secondary)", textTransform: "uppercase", letterSpacing: "0.03em" }}>
-                      {n.appName}
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13.5, color: "var(--apple-label-2)" }}>
+                    <span style={{ fontWeight: 600 }}>{n.appName}</span>
+                    <span>·</span>
+                    <span className="tabular">
+                      {new Date(n.postedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
                     </span>
-                    <span className="tabular">{new Date(n.postedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
                   </div>
-                  <div style={{ fontWeight: 600, fontSize: 13.5, marginTop: 2 }}>
+                  <div style={{ fontWeight: 600, fontSize: 16, marginTop: 4 }}>
                     {n.title || "(No title)"}
                   </div>
                   {n.text && (
-                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
+                    <div style={{ fontSize: 14.5, color: "var(--apple-label-2)", marginTop: 4, lineHeight: 1.45 }}>
                       {n.text}
                     </div>
                   )}
@@ -100,14 +106,14 @@ export function NotificationsPage({
               </div>
               {n.canDismiss && (
                 <button type="button" className="btn" style={{ flexShrink: 0 }} onClick={() => onDismiss(n.key)}>
-                  <Check size={12} /> Dismiss
+                  <Check size={15} /> Dismiss
                 </button>
               )}
             </div>
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -131,50 +137,46 @@ export function ClipboardPage({
   const [manualText, setManualText] = useState("");
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      <div>
-        <div className="apple-section-title">Universal Clipboard</div>
-        <div className="apple-group">
-          <div className="apple-row" style={{ padding: "12px 14px" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 7,
-                  background: "var(--apple-blue)",
-                  color: "#fff",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <ClipboardCheck size={14} />
-              </span>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>Authenticated Clipboard Sync</div>
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  SHA-256 loop prevention · 64 KB cap · Sensitive Android items masked automatically
-                </div>
+    <>
+      <PageHeader
+        title="Universal Clipboard"
+        subtitle="Encrypted text handoff between your Mac and Android clipboard"
+      />
+
+      <GroupedList>
+        <GroupedRow>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            <span
+              className="apple-icon-badge"
+              style={{ width: 38, height: 38, borderRadius: 10, background: "var(--apple-blue)" }}
+            >
+              <ClipboardCheck size={19} />
+            </span>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 16 }}>Automatic Clipboard Sync</div>
+              <div style={{ fontSize: 14, color: "var(--apple-label-2)", marginTop: 2 }}>
+                Loop-protected with SHA-256 · Up to 64 KB · Sensitive Android items are masked
               </div>
             </div>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-              <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
-                {syncEnabled ? "Enabled" : "Paused"}
-              </span>
-              <input
-                type="checkbox"
-                className="apple-switch"
-                checked={syncEnabled}
-                onChange={(e) => onToggleSync(e.target.checked)}
-              />
-            </label>
           </div>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+            <span style={{ fontSize: 14.5, color: "var(--apple-label-2)", fontWeight: 500 }}>
+              {syncEnabled ? "Enabled" : "Paused"}
+            </span>
+            <input
+              type="checkbox"
+              className="apple-switch"
+              checked={syncEnabled}
+              onChange={(e) => onToggleSync(e.target.checked)}
+            />
+          </label>
+        </GroupedRow>
 
-          <div className="apple-row" style={{ padding: "12px 14px", gap: 10 }}>
+        <GroupedRow style={{ padding: "16px 18px" }}>
+          <div style={{ display: "flex", gap: 10, width: "100%" }}>
             <input
               className="input"
-              placeholder="Send text from Mac to your Android clipboard…"
+              placeholder="Type or paste text to send to your Android clipboard…"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
               onKeyDown={(e) => {
@@ -186,33 +188,40 @@ export function ClipboardPage({
             />
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-primary btn-lg"
               disabled={!connected || !syncEnabled || !manualText}
               onClick={() => {
                 onPushMacClipboard(manualText);
                 setManualText("");
               }}
             >
-              <Send size={13} /> Send
+              <Send size={15} /> Send
             </button>
           </div>
-        </div>
-      </div>
+        </GroupedRow>
+      </GroupedList>
 
       <div>
-        <div className="apple-section-title">Recent Synced Entries ({history.length})</div>
+        <SectionHeading
+          title="Recent Clipboard History"
+          subtitle={`${history.length} synced ${history.length === 1 ? "entry" : "entries"} in this session`}
+        />
         {history.length === 0 ? (
-          <div className="card empty-state">No clipboard exchanges in this session yet.</div>
+          <EmptyStateCard
+            icon={<ClipboardCopy size={34} />}
+            title="No Clipboard History Yet"
+            description="Copy text on either device or send text above to sync across your devices."
+          />
         ) : (
-          <div className="apple-group">
+          <GroupedList>
             {history.map((item) => (
-              <div key={item.id} className="apple-row" style={{ padding: "10px 14px", gap: 12 }}>
+              <GroupedRow key={item.id}>
                 <div style={{ maxWidth: "78%", minWidth: 0 }}>
                   <div
                     className="tabular"
-                    style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", gap: 6, alignItems: "center" }}
+                    style={{ fontSize: 13, color: "var(--apple-label-2)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
                   >
-                    <Shield size={11.5} color="var(--apple-blue)" />
+                    <Shield size={14} color="var(--apple-blue)" />
                     <span>{item.sourceDeviceId}</span>
                     <span>·</span>
                     <span>{item.byteLength} bytes</span>
@@ -222,19 +231,19 @@ export function ClipboardPage({
                   </div>
                   <div
                     className="mono"
-                    style={{ fontSize: 12, marginTop: 4, wordBreak: "break-word", color: "var(--text-primary)" }}
+                    style={{ fontSize: 14.5, marginTop: 6, wordBreak: "break-word", color: "var(--apple-label)" }}
                   >
                     {item.isSensitive ? "•••••••• (Masked sensitive content)" : item.text}
                   </div>
                 </div>
                 <button type="button" className="btn" onClick={() => onCopyToMac(item.text)}>
-                  <ClipboardCopy size={12} /> Copy on Mac
+                  <ClipboardCopy size={15} /> Copy on Mac
                 </button>
-              </div>
+              </GroupedRow>
             ))}
-          </div>
+          </GroupedList>
         )}
       </div>
-    </div>
+    </>
   );
 }
