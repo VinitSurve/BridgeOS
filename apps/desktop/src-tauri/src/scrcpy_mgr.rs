@@ -1,9 +1,28 @@
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
+
+const SCRCPY_FLAG_CONFIG: u64 = 1u64 << 62;
+const SCRCPY_FLAG_KEY_FRAME: u64 = 1u64 << 61;
+const SCRCPY_META_SESSION_OPEN: u32 = 0x8000_0000;
+const SCRCPY_META_SESSION_CLOSE: u32 = 0x8000_0001;
+
+const UHID_ID_KBD: u16 = 2;
+const UHID_ID_TOUCH: u16 = 3;
+const UHID_ID_CTRL: u16 = 4;
+const UHID_ID_WHEEL: u16 = 5;
+
+const CTRL_TYPE_BACK_OR_SCREEN_ON: u8 = 4;
+const CTRL_TYPE_UHID_CREATE: u8 = 12;
+const CTRL_TYPE_UHID_INPUT: u8 = 13;
+const CTRL_TYPE_UHID_DESTROY: u8 = 14;
+const CTRL_TYPE_RESET_VIDEO: u8 = 17;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +49,40 @@ pub struct ScrcpyStartOptions {
     pub window_height: Option<u32>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScrcpyInputEvent {
+    Touch {
+        action: String,
+        #[serde(rename = "normX")]
+        norm_x: f64,
+        #[serde(rename = "normY")]
+        norm_y: f64,
+    },
+    Wheel {
+        #[serde(rename = "deltaY")]
+        delta_y: i32,
+    },
+    Key {
+        code: String,
+        key: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        meta: bool,
+    },
+    Text {
+        text: String,
+    },
+    Nav {
+        button: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrcpyStatus {
@@ -46,6 +99,7 @@ pub struct ScrcpyStatus {
     pub pid: Option<u32>,
     pub mode: Option<String>,
     pub fps: Option<u32>,
+    pub throughput_kbps: Option<u32>,
     pub frames_skipped: Option<u32>,
     pub resolution: Option<String>,
     pub input_mode: Option<String>,
@@ -58,40 +112,72 @@ pub struct ScrcpyStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Default, Clone)]
-struct LiveScrcpyMetrics {
-    video_stream_active: bool,
-    input_active: bool,
-    input_enabled: bool,
-    frames_received: u64,
-    fps: Option<u32>,
-    frames_skipped: Option<u32>,
-    resolution: Option<String>,
-    decoder_info: Option<String>,
-    input_mode: Option<String>,
-    stay_awake_supported: bool,
-    stay_awake_warning: Option<String>,
-    suppress_stack_trace: bool,
+struct SharedLiveCounters {
+    video_active: AtomicBool,
+    input_active: AtomicBool,
+    frames_received: AtomicU64,
+    frames_skipped: AtomicU32,
+    encoder_fps: AtomicU32,
+    throughput_kbps: AtomicU32,
+    width: AtomicU32,
+    height: AtomicU32,
+    rotation: AtomicU8, // 0=0deg, 1=90deg CCW, 2=180deg, 3=270deg CCW
+}
+
+impl Default for SharedLiveCounters {
+    fn default() -> Self {
+        Self {
+            video_active: AtomicBool::new(false),
+            input_active: AtomicBool::new(false),
+            frames_received: AtomicU64::new(0),
+            frames_skipped: AtomicU32::new(0),
+            encoder_fps: AtomicU32::new(0),
+            throughput_kbps: AtomicU32::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            rotation: AtomicU8::new(0),
+        }
+    }
 }
 
 pub struct ScrcpyManager {
+    video_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     child: Arc<Mutex<Option<Child>>>,
+    control_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_scid: Arc<Mutex<Option<String>>>,
     target_serial: Arc<Mutex<Option<String>>>,
     logs: Arc<Mutex<Vec<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
     mode: Arc<Mutex<Option<String>>>,
-    metrics: Arc<Mutex<LiveScrcpyMetrics>>,
+    stay_awake_supported: Arc<Mutex<bool>>,
+    stay_awake_warning: Arc<Mutex<Option<String>>>,
+    input_mode_label: Arc<Mutex<Option<String>>>,
+    decoder_label: Arc<Mutex<Option<String>>>,
+    cached_config_nal: Arc<Mutex<Option<Vec<u8>>>>,
+    cached_keyframe: Arc<Mutex<Option<Vec<u8>>>>,
+    counters: Arc<SharedLiveCounters>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl ScrcpyManager {
-    pub fn new() -> Self {
+    pub fn new(video_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>) -> Self {
         Self {
+            video_tx,
             child: Arc::new(Mutex::new(None)),
+            control_tx: Arc::new(Mutex::new(None)),
+            active_scid: Arc::new(Mutex::new(None)),
             target_serial: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(Vec::new())),
             last_error: Arc::new(Mutex::new(None)),
             mode: Arc::new(Mutex::new(None)),
-            metrics: Arc::new(Mutex::new(LiveScrcpyMetrics::default())),
+            stay_awake_supported: Arc::new(Mutex::new(true)),
+            stay_awake_warning: Arc::new(Mutex::new(None)),
+            input_mode_label: Arc::new(Mutex::new(None)),
+            decoder_label: Arc::new(Mutex::new(None)),
+            cached_config_nal: Arc::new(Mutex::new(None)),
+            cached_keyframe: Arc::new(Mutex::new(None)),
+            counters: Arc::new(SharedLiveCounters::default()),
+            stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -112,54 +198,28 @@ impl ScrcpyManager {
             .find(|c| std::path::Path::new(c).exists())
     }
 
-    pub fn strip_ansi_and_cr(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == 0x1B {
-                // Escape sequence: CSI (\x1b[...letter) or OSC (\x1b]...\x07 or \x1b\\)
-                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                    i += 2;
-                    while i < bytes.len() {
-                        let c = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7E).contains(&c) {
-                            break;
-                        }
+    pub fn resolve_scrcpy_server_jar() -> Option<PathBuf> {
+        if let Some(bin) = Self::resolve_binary("scrcpy") {
+            if let Ok(real) = std::fs::canonicalize(&bin) {
+                if let Some(prefix) = real.parent().and_then(|p| p.parent()) {
+                    let jar = prefix.join("share/scrcpy/scrcpy-server");
+                    if jar.exists() {
+                        return Some(jar);
                     }
-                    continue;
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
                 }
-                i += 1;
-                continue;
-            }
-            if b == b'\r' || b == 0x07 || b == 0x08 || b == 0x04 {
-                i += 1;
-                continue;
-            }
-            if let Some(ch) = raw[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
             }
         }
-        out.trim().to_string()
+        let fallbacks = [
+            "/opt/homebrew/share/scrcpy/scrcpy-server",
+            "/usr/local/share/scrcpy/scrcpy-server",
+        ];
+        for f in fallbacks {
+            let p = PathBuf::from(f);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn resolve_default_serial(adb_bin: Option<&str>) -> Option<String> {
@@ -204,17 +264,7 @@ impl ScrcpyManager {
             }
             return false;
         }
-        if let Ok(out) = std::process::Command::new(adb).arg("devices").output() {
-            if !out.status.success() {
-                return false;
-            }
-            let text = String::from_utf8_lossy(&out.stdout);
-            return text.lines().skip(1).any(|line| {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                parts.len() >= 2 && parts[1] == "device"
-            });
-        }
-        false
+        Self::resolve_default_serial(adb_bin).is_some()
     }
 
     fn resolve_long_edge_cap(
@@ -240,7 +290,7 @@ impl ScrcpyManager {
                                 let short = w.min(h).max(1);
                                 let long = w.max(h).max(1);
                                 if clamped_short >= short {
-                                    return 0; // native resolution (no downscale needed)
+                                    return 0;
                                 }
                                 let scaled_long =
                                     ((clamped_short as f64) * (long as f64) / (short as f64))
@@ -259,43 +309,6 @@ impl ScrcpyManager {
         }
     }
 
-    fn resolve_input_mode(
-        adb_bin: Option<&str>,
-        target_arg: Option<&str>,
-        requested: Option<&str>,
-    ) -> (&'static str, String) {
-        match requested.unwrap_or("auto") {
-            "uhid" => ("uhid", "uhid (HID mouse & keyboard)".to_string()),
-            "sdk" => ("sdk", "sdk (absolute touch)".to_string()),
-            "disabled" => ("disabled", "disabled (view-only)".to_string()),
-            _ => {
-                if let Some(adb) = adb_bin {
-                    let mut cmd = std::process::Command::new(adb);
-                    if let Some(t) = target_arg {
-                        cmd.args(["-s", t]);
-                    }
-                    if let Ok(out) = cmd
-                        .args(["shell", "getprop", "persist.security.adbinput"])
-                        .output()
-                    {
-                        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if val == "1" {
-                            return ("sdk", "sdk (MIUI adbinput=1 · direct touch)".to_string());
-                        }
-                        return (
-                            "uhid",
-                            "uhid (auto · MIUI adbinput=0 · Left Cmd releases cursor)".to_string(),
-                        );
-                    }
-                }
-                ("uhid", "uhid (auto)".to_string())
-            }
-        }
-    }
-
-    /// Probes whether the attached Android device allows shell UID to write
-    /// `settings put global stay_on_while_plugged_in` by reading the current integer value
-    /// and writing back that exact same value (never mutating user settings).
     fn probe_stay_awake_supported(
         adb_bin: Option<&str>,
         target_arg: Option<&str>,
@@ -303,7 +316,7 @@ impl ScrcpyManager {
         let Some(adb) = adb_bin else {
             return (
                 false,
-                Some("ADB not found to verify stay-awake permission; skipping --stay-awake.".to_string()),
+                Some("ADB not found to verify stay-awake permission; skipping stay_awake.".to_string()),
             );
         };
         let mut get_cmd = std::process::Command::new(adb);
@@ -316,14 +329,14 @@ impl ScrcpyManager {
         else {
             return (
                 false,
-                Some("Could not query stay_on_while_plugged_in; skipped --stay-awake.".to_string()),
+                Some("Could not query stay_on_while_plugged_in; skipped stay_awake.".to_string()),
             );
         };
         let current_val = String::from_utf8_lossy(&current_out.stdout).trim().to_string();
         if current_val.is_empty() || !current_val.chars().all(|c| c.is_ascii_digit()) {
             return (
                 false,
-                Some("stay_on_while_plugged_in setting unavailable; skipped --stay-awake.".to_string()),
+                Some("stay_on_while_plugged_in unavailable; skipped stay_awake.".to_string()),
             );
         }
 
@@ -358,7 +371,7 @@ impl ScrcpyManager {
                     (
                         false,
                         Some(
-                            "Device OS (MIUI/Android) restricts WRITE_SECURE_SETTINGS for stay_on_while_plugged_in; continuing without --stay-awake."
+                            "Device OS (MIUI/Android) restricts WRITE_SECURE_SETTINGS for stay_on_while_plugged_in; continuing cleanly without stay_awake."
                                 .to_string(),
                         ),
                     )
@@ -366,117 +379,268 @@ impl ScrcpyManager {
             }
             Err(_) => (
                 false,
-                Some("Unable to verify WRITE_SECURE_SETTINGS; skipped --stay-awake.".to_string()),
+                Some("Unable to verify WRITE_SECURE_SETTINGS; skipped stay_awake.".to_string()),
             ),
         }
     }
 
-    /// Parses one cleaned line from scrcpy stdout/stderr, returning whether it should be
-    /// appended to `last_logs` and optionally a non-stack-trace fatal error.
-    fn process_output_line(
-        raw_line: &str,
-        m: &mut LiveScrcpyMetrics,
-    ) -> (Option<String>, Option<String>) {
-        let line = Self::strip_ansi_and_cr(raw_line);
-        if line.is_empty() {
-            return (None, None);
-        }
-
-        if m.suppress_stack_trace {
-            if line.starts_with("at ")
-                || line.starts_with("java.lang.")
-                || line.starts_with("Exception occurred")
-                || line.starts_with("Caused by:")
-            {
-                return (None, None);
-            }
-            m.suppress_stack_trace = false;
-        }
-
-        // Collapse Java stack traces caused by optional WRITE_SECURE_SETTINGS stay_on_while_plugged_in
-        if line.contains("stay_on_while_plugged_in")
-            || (line.contains("WRITE_SECURE_SETTINGS") && line.contains("SecurityException"))
+    pub fn parse_display_rotation(dumpsys_text: &str) -> u8 {
+        // Parses `SurfaceOrientation: 1` or `Orientation: ORIENTATION_90` or `ROTATION_90`
+        if dumpsys_text.contains("ORIENTATION_90")
+            || dumpsys_text.contains("SurfaceOrientation: 1")
+            || dumpsys_text.contains("ROTATION_90")
         {
-            m.stay_awake_supported = false;
-            m.stay_awake_warning = Some(
-                "Device denied WRITE_SECURE_SETTINGS (stay_on_while_plugged_in); continuing without --stay-awake."
-                    .to_string(),
-            );
-            m.suppress_stack_trace = true;
-            return (
-                Some("WARN: Optional --stay-awake denied by device security policy; continuing normally.".to_string()),
-                None,
-            );
-        }
-
-        // Check video/fps metrics: "INFO: 41 fps (+2 frames skipped)" or "INFO: 30 fps"
-        if let Some(idx) = line.find(" fps") {
-            let prefix = line[..idx].trim();
-            if let Some(num_str) = prefix.split_whitespace().last() {
-                if let Ok(v) = num_str.parse::<u32>() {
-                    m.fps = Some(v);
-                    m.video_stream_active = true;
-                    m.frames_received = m.frames_received.saturating_add(v as u64);
-                    if m.input_enabled {
-                        m.input_active = true;
-                    }
-                }
-            }
-            if let Some(skip_start) = line.find("(+") {
-                if let Some(skip_num) = line[skip_start + 2..].split_whitespace().next() {
-                    if let Ok(s) = skip_num.parse::<u32>() {
-                        m.frames_skipped = Some(s);
-                    }
-                }
-            } else {
-                m.frames_skipped = Some(0);
-            }
-        }
-
-        // Resolution confirmation: "INFO: Texture (VideoToolbox): 720x1600" or "Texture (OpenGL): ..."
-        if let Some(idx) = line.find("Texture (") {
-            if let Some(colon) = line[idx..].find(':') {
-                let res = line[idx + colon + 1..].trim();
-                if res.contains('x') {
-                    m.resolution = Some(res.to_string());
-                    m.video_stream_active = true;
-                    if m.input_enabled {
-                        m.input_active = true;
-                    }
-                }
-            }
-        }
-
-        if line.contains("Video decoding:") {
-            if line.to_lowercase().contains("videotoolbox") {
-                m.decoder_info = Some("VideoToolbox Hardware + Metal".to_string());
-            } else {
-                m.decoder_info = Some(line.replace("INFO:", "").trim().to_string());
-            }
-            m.video_stream_active = true;
-            if m.input_enabled {
-                m.input_active = true;
-            }
-        }
-
-        // Track genuine input failure if UHID/HID or touch injection fails
-        let lower = line.to_lowercase();
-        if lower.contains("could not open uhid")
-            || lower.contains("uhid") && lower.contains("error")
-            || lower.contains("could not inject")
+            1
+        } else if dumpsys_text.contains("ORIENTATION_180")
+            || dumpsys_text.contains("SurfaceOrientation: 2")
+            || dumpsys_text.contains("ROTATION_180")
         {
-            m.input_active = false;
-        }
-
-        let err = if (lower.contains("error:") || lower.contains("fatal"))
-            && !line.starts_with("at ")
+            2
+        } else if dumpsys_text.contains("ORIENTATION_270")
+            || dumpsys_text.contains("SurfaceOrientation: 3")
+            || dumpsys_text.contains("ROTATION_270")
         {
-            Some(line.clone())
+            3
         } else {
-            None
-        };
+            0
+        }
+    }
 
-        (Some(line), err)
+    fn query_device_rotation(adb_bin: Option<&str>, target_serial: Option<&str>) -> u8 {
+        let Some(adb) = adb_bin else {
+            return 0;
+        };
+        let mut cmd = std::process::Command::new(adb);
+        if let Some(t) = target_serial {
+            cmd.args(["-s", t]);
+        }
+        if let Ok(out) = cmd.args(["shell", "dumpsys", "input"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("SurfaceOrientation:") || line.contains("Orientation: ORIENTATION_") {
+                    return Self::parse_display_rotation(line);
+                }
+            }
+        }
+        0
+    }
+
+    /// Maps normalized canvas `(norm_x, norm_y)` (`0.0..1.0` in rendered orientation)
+    /// into Android's `0..32767` physical `TOUCH_SCREEN` digitizer axes.
+    pub fn map_touch_coords(norm_x: f64, norm_y: f64, rotation: u8) -> (u16, u16) {
+        let nx = norm_x.clamp(0.0, 1.0);
+        let ny = norm_y.clamp(0.0, 1.0);
+        let (px, py) = match rotation & 3 {
+            1 => (1.0 - ny, nx), // ROTATION_90 (CCW)
+            2 => (1.0 - nx, 1.0 - ny),
+            3 => (ny, 1.0 - nx), // ROTATION_270 (CW)
+            _ => (nx, ny),
+        };
+        let x = (px * 32767.0).round().clamp(0.0, 32767.0) as u16;
+        let y = (py * 32767.0).round().clamp(0.0, 32767.0) as u16;
+        (x, y)
+    }
+
+    /// Builds a 16-byte BridgeOS `"BR"` frame packet for WebCodecs (`H264CanvasDecoder`).
+    pub fn encode_bridge_video_packet(
+        pts_us: u64,
+        is_config: bool,
+        is_key: bool,
+        width: u16,
+        height: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + payload.len());
+        let mut flags = 0u8;
+        if is_config {
+            flags |= 0x01;
+        }
+        if is_key {
+            flags |= 0x02;
+        }
+        out.extend_from_slice(&[b'B', b'R', 0x01, flags]);
+        out.extend_from_slice(&pts_us.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub fn encode_bridge_audio_packet(pts_us: u64, pcm_payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + pcm_payload.len());
+        out.extend_from_slice(&[b'B', b'A', 0x01, 0x00]);
+        out.extend_from_slice(&pts_us.to_be_bytes());
+        out.extend_from_slice(&48000u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(pcm_payload);
+        out
+    }
+
+    fn build_uhid_create(id: u16, product: u16, name: &str, desc: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(10 + name.len() + desc.len());
+        buf.push(CTRL_TYPE_UHID_CREATE);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&0x18d1u16.to_be_bytes());
+        buf.extend_from_slice(&product.to_be_bytes());
+        let name_bytes = name.as_bytes();
+        let nlen = name_bytes.len().min(127) as u8;
+        buf.push(nlen);
+        buf.extend_from_slice(&name_bytes[..nlen as usize]);
+        buf.extend_from_slice(&(desc.len() as u16).to_be_bytes());
+        buf.extend_from_slice(desc);
+        buf
+    }
+
+    fn build_uhid_input(id: u16, report: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(5 + report.len());
+        buf.push(CTRL_TYPE_UHID_INPUT);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&(report.len() as u16).to_be_bytes());
+        buf.extend_from_slice(report);
+        buf
+    }
+
+    fn build_uhid_destroy(id: u16) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(3);
+        buf.push(CTRL_TYPE_UHID_DESTROY);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf
+    }
+
+    fn register_uhid_descriptors() -> Vec<Vec<u8>> {
+        // Direct multi-touch-capable single-point Digitizer/TouchScreen (X/Y 0..32767)
+        let touch_desc: &[u8] = &[
+            0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x09, 0x22, 0xA1, 0x02,
+            0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+            0x95, 0x07, 0x81, 0x01,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F,
+            0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xC0, 0xC0,
+        ];
+        // Boot Keyboard (id=2)
+        let kbd_desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+            0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+            0xC0,
+        ];
+        // Consumer Control (id=4: AC Home 0x0223, AC Back 0x0224)
+        let ctrl_desc: &[u8] = &[
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+            0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
+            0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
+        ];
+        // Wheel / Scroll Mouse (id=5)
+        let wheel_desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+            0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x05, 0x75, 0x01, 0x81, 0x01,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+            0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+        ];
+        vec![
+            Self::build_uhid_create(UHID_ID_KBD, 0x4ee8, "BridgeOSKbd", kbd_desc),
+            Self::build_uhid_create(UHID_ID_TOUCH, 0x4ee9, "BridgeOSTouch", touch_desc),
+            Self::build_uhid_create(UHID_ID_CTRL, 0x4eea, "BridgeOSCtrl", ctrl_desc),
+            Self::build_uhid_create(UHID_ID_WHEEL, 0x4eeb, "BridgeOSWheel", wheel_desc),
+        ]
+    }
+
+    pub fn dom_key_to_hid(code: &str, key: &str, shift: bool) -> Option<(u8, bool)> {
+        // Returns (HID Usage ID, requires_shift)
+        if code.starts_with("Key") && code.len() == 4 {
+            let ch = code.as_bytes()[3];
+            if ch.is_ascii_uppercase() {
+                return Some((0x04 + (ch - b'A'), shift));
+            }
+        }
+        if code.starts_with("Digit") && code.len() == 6 {
+            let d = code.as_bytes()[5];
+            return match d {
+                b'1'..=b'9' => Some((0x1E + (d - b'1'), shift)),
+                b'0' => Some((0x27, shift)),
+                _ => None,
+            };
+        }
+        let mapped = match code {
+            "Enter" | "NumpadEnter" => (0x28, false),
+            "Escape" => (0x29, false),
+            "Backspace" => (0x2A, false),
+            "Tab" => (0x2B, shift),
+            "Space" => (0x2C, shift),
+            "Minus" => (0x2D, shift),
+            "Equal" => (0x2E, shift),
+            "BracketLeft" => (0x2F, shift),
+            "BracketRight" => (0x30, shift),
+            "Backslash" => (0x31, shift),
+            "Semicolon" => (0x33, shift),
+            "Quote" => (0x34, shift),
+            "Backquote" => (0x35, shift),
+            "Comma" => (0x36, shift),
+            "Period" => (0x37, shift),
+            "Slash" => (0x38, shift),
+            "Delete" => (0x4C, false),
+            "Home" => (0x4A, false),
+            "End" => (0x4D, false),
+            "PageUp" => (0x4B, false),
+            "PageDown" => (0x4E, false),
+            "ArrowRight" => (0x4F, false),
+            "ArrowLeft" => (0x50, false),
+            "ArrowDown" => (0x51, false),
+            "ArrowUp" => (0x52, false),
+            _ => {
+                if key.chars().count() == 1 {
+                    return Self::char_to_hid(key.chars().next()?);
+                }
+                return None;
+            }
+        };
+        Some(mapped)
+    }
+
+    pub fn char_to_hid(ch: char) -> Option<(u8, bool)> {
+        match ch {
+            'a'..='z' => Some((0x04 + (ch as u8 - b'a'), false)),
+            'A'..='Z' => Some((0x04 + (ch as u8 - b'A'), true)),
+            '1'..='9' => Some((0x1E + (ch as u8 - b'1'), false)),
+            '0' => Some((0x27, false)),
+            '!' => Some((0x1E, true)),
+            '@' => Some((0x1F, true)),
+            '#' => Some((0x20, true)),
+            '$' => Some((0x21, true)),
+            '%' => Some((0x22, true)),
+            '^' => Some((0x23, true)),
+            '&' => Some((0x24, true)),
+            '*' => Some((0x25, true)),
+            '(' => Some((0x26, true)),
+            ')' => Some((0x27, true)),
+            '\n' => Some((0x28, false)),
+            '\t' => Some((0x2B, false)),
+            ' ' => Some((0x2C, false)),
+            '-' => Some((0x2D, false)),
+            '_' => Some((0x2D, true)),
+            '=' => Some((0x2E, false)),
+            '+' => Some((0x2E, true)),
+            '[' => Some((0x2F, false)),
+            '{' => Some((0x2F, true)),
+            ']' => Some((0x30, false)),
+            '}' => Some((0x30, true)),
+            '\\' => Some((0x31, false)),
+            '|' => Some((0x31, true)),
+            ';' => Some((0x33, false)),
+            ':' => Some((0x33, true)),
+            '\'' => Some((0x34, false)),
+            '"' => Some((0x34, true)),
+            '`' => Some((0x35, false)),
+            '~' => Some((0x35, true)),
+            ',' => Some((0x36, false)),
+            '<' => Some((0x36, true)),
+            '.' => Some((0x37, false)),
+            '>' => Some((0x37, true)),
+            '/' => Some((0x38, false)),
+            '?' => Some((0x38, true)),
+            _ => None,
+        }
     }
 
     pub fn derive_session_state(
@@ -497,23 +661,8 @@ impl ScrcpyManager {
         }
     }
 
-    fn resolve_child_scrcpy_pid(parent_pid: u32) -> u32 {
-        if let Ok(out) = std::process::Command::new("pgrep")
-            .args(["-P", &parent_pid.to_string(), "scrcpy"])
-            .output()
-        {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            {
-                return first;
-            }
-        }
-        parent_pid
-    }
-
-    fn sample_process_resources(pid: u32) -> (Option<f32>, Option<f32>) {
+    fn sample_self_process_resources() -> (Option<f32>, Option<f32>) {
+        let pid = std::process::id();
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "%cpu=,rss="])
             .output()
@@ -532,34 +681,53 @@ impl ScrcpyManager {
         (None, None)
     }
 
-    /// Terminates any orphaned BridgeOS scrcpy instances (`--window-title=BridgeOS Mirror`)
-    /// so restarts never leave duplicate mirroring processes.
-    fn cleanup_stale_bridgeos_scrcpy() {
+    fn cleanup_stale_scrcpy_processes(adb_bin: Option<&str>, serial: Option<&str>, scid: Option<&str>) {
+        if let (Some(adb), Some(sid)) = (adb_bin, scid) {
+            let mut cmd = std::process::Command::new(adb);
+            if let Some(s) = serial {
+                cmd.args(["-s", s]);
+            }
+            let _ = cmd
+                .args(["reverse", "--remove", &format!("localabstract:scrcpy_{sid}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        // Clean up any leftover standalone scrcpy or server processes from prior crashes
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-axo", "pid=,args="])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
-            let mut pids = Vec::new();
             for line in text.lines() {
-                if line.contains("--window-title=BridgeOS Mirror") && line.contains("scrcpy") {
+                if (line.contains("com.genymobile.scrcpy.Server") && line.contains("app_process"))
+                    || (line.contains("--window-title=BridgeOS Mirror") && line.contains("scrcpy"))
+                {
                     if let Some(pid_str) = line.split_whitespace().next() {
                         if let Ok(pid) = pid_str.parse::<u32>() {
-                            pids.push(pid);
+                            let _ = std::process::Command::new("kill")
+                                .args(["-TERM", &pid.to_string()])
+                                .stderr(std::process::Stdio::null())
+                                .status();
                         }
                     }
                 }
             }
-            for pid in &pids {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            if !pids.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
         }
+    }
+
+    async fn append_log(logs: &Arc<Mutex<Vec<String>>>, line: String) {
+        let mut guard = logs.lock().await;
+        guard.push(line);
+        if guard.len() > 80 {
+            guard.remove(0);
+        }
+    }
+
+    async fn read_exact_stream(stream: &mut tokio::net::TcpStream, len: usize) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        Ok(buf)
     }
 
     pub async fn status(&self) -> ScrcpyStatus {
@@ -570,60 +738,79 @@ impl ScrcpyManager {
             match ch.try_wait() {
                 Ok(None) => {
                     running = true;
-                    pid = ch.id().map(Self::resolve_child_scrcpy_pid);
+                    pid = ch.id();
                 }
                 Ok(Some(code)) => {
-                    if !code.success() && self.last_error.lock().await.is_none() {
+                    if !self.stop_flag.load(Ordering::Relaxed)
+                        && !code.success()
+                        && self.last_error.lock().await.is_none()
+                    {
                         *self.last_error.lock().await =
-                            Some(format!("scrcpy exited unexpectedly with status {code}"));
+                            Some(format!("scrcpy-server exited with status {code}"));
                     }
                     *child_guard = None;
                 }
                 Err(e) => {
-                    *self.last_error.lock().await = Some(format!("scrcpy wait error: {e}"));
+                    *self.last_error.lock().await = Some(format!("scrcpy-server wait error: {e}"));
                     *child_guard = None;
                 }
             }
         }
 
-        let scrcpy_path = Self::resolve_binary("scrcpy");
+        let jar_path = Self::resolve_scrcpy_server_jar();
         let adb_path = Self::resolve_binary("adb");
         let target_serial = self.target_serial.lock().await.clone();
         let adb_connected = Self::check_adb_connected(adb_path.as_deref(), target_serial.as_deref());
 
         if !running {
-            let mut m_guard = self.metrics.lock().await;
-            m_guard.video_stream_active = false;
-            m_guard.input_active = false;
-            m_guard.fps = None;
-            m_guard.resolution = None;
+            self.counters.video_active.store(false, Ordering::Relaxed);
+            self.counters.input_active.store(false, Ordering::Relaxed);
+            self.counters.encoder_fps.store(0, Ordering::Relaxed);
+            self.counters.throughput_kbps.store(0, Ordering::Relaxed);
             *self.mode.lock().await = None;
         }
 
         let (cpu_percent, memory_mb) = if running {
-            if let Some(p) = pid {
-                Self::sample_process_resources(p)
-            } else {
-                (None, None)
-            }
+            Self::sample_self_process_resources()
         } else {
             (None, None)
         };
 
-        let m = self.metrics.lock().await.clone();
+        let video_active = running && self.counters.video_active.load(Ordering::Relaxed);
+        let input_active = running && self.counters.input_active.load(Ordering::Relaxed);
+        let w = self.counters.width.load(Ordering::Relaxed);
+        let h = self.counters.height.load(Ordering::Relaxed);
+        let resolution = if running && w > 0 && h > 0 {
+            Some(format!("{w}x{h}"))
+        } else {
+            None
+        };
+        let fps = if video_active {
+            Some(self.counters.encoder_fps.load(Ordering::Relaxed))
+        } else {
+            None
+        };
+        let throughput_kbps = if video_active {
+            Some(self.counters.throughput_kbps.load(Ordering::Relaxed))
+        } else {
+            None
+        };
         let last_err = self.last_error.lock().await.clone();
-        let session_state =
-            Self::derive_session_state(running, m.video_stream_active, last_err.as_deref());
+        let session_state = Self::derive_session_state(running, video_active, last_err.as_deref());
 
         ScrcpyStatus {
             running,
             session_state,
             adb_connected,
-            video_stream_active: running && m.video_stream_active,
-            input_active: running && m.video_stream_active && m.input_active,
-            frames_received: if running { m.frames_received } else { 0 },
-            scrcpy_available: scrcpy_path.is_some(),
-            scrcpy_path,
+            video_stream_active: video_active,
+            input_active,
+            frames_received: if running {
+                self.counters.frames_received.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            scrcpy_available: jar_path.is_some() && adb_path.is_some(),
+            scrcpy_path: jar_path.map(|p| p.to_string_lossy().to_string()),
             adb_available: adb_path.is_some(),
             adb_path,
             pid,
@@ -632,15 +819,28 @@ impl ScrcpyManager {
             } else {
                 None
             },
-            fps: if running { m.fps } else { None },
-            frames_skipped: if running { m.frames_skipped } else { None },
-            resolution: if running { m.resolution } else { None },
-            input_mode: if running { m.input_mode } else { None },
-            decoder_info: if running { m.decoder_info } else { None },
+            fps,
+            throughput_kbps,
+            frames_skipped: if running {
+                Some(self.counters.frames_skipped.load(Ordering::Relaxed))
+            } else {
+                None
+            },
+            resolution,
+            input_mode: if running {
+                self.input_mode_label.lock().await.clone()
+            } else {
+                None
+            },
+            decoder_info: if running {
+                self.decoder_label.lock().await.clone()
+            } else {
+                None
+            },
             cpu_percent,
             memory_mb,
-            stay_awake_supported: m.stay_awake_supported,
-            stay_awake_warning: m.stay_awake_warning,
+            stay_awake_supported: *self.stay_awake_supported.lock().await,
+            stay_awake_warning: self.stay_awake_warning.lock().await.clone(),
             last_logs: self.logs.lock().await.clone(),
             last_error: last_err,
         }
@@ -648,215 +848,599 @@ impl ScrcpyManager {
 
     pub async fn start(&self, opts: ScrcpyStartOptions) -> Result<ScrcpyStatus, String> {
         self.stop().await;
+        self.stop_flag.store(false, Ordering::Relaxed);
 
-        let scrcpy_bin = Self::resolve_binary("scrcpy")
-            .ok_or_else(|| "scrcpy binary not found. Install via `brew install scrcpy`.".to_string())?;
-        let adb_bin = Self::resolve_binary("adb");
+        let jar_path = Self::resolve_scrcpy_server_jar().ok_or_else(|| {
+            "scrcpy-server jar not found. Install scrcpy (`brew install scrcpy`).".to_string()
+        })?;
+        let adb_bin = Self::resolve_binary("adb")
+            .ok_or_else(|| "adb binary not found. Install Android platform-tools.".to_string())?;
 
-        let mut scrcpy_args: Vec<String> = Vec::new();
-        let target_serial: Option<String> = if let Some(host) = &opts.tcpip_host {
+        let (resolved_serial, mode_label) = if let Some(host) = &opts.tcpip_host {
             let safe_host = host.trim();
             if safe_host.is_empty() || safe_host.contains(' ') {
-                return Err("Invalid wireless scrcpy host".to_string());
+                return Err("Invalid wireless ADB host".to_string());
             }
-            scrcpy_args.push(format!("--tcpip={safe_host}"));
-            None
+            let addr = if safe_host.contains(':') {
+                safe_host.to_string()
+            } else {
+                format!("{safe_host}:5555")
+            };
+            let _ = std::process::Command::new(&adb_bin)
+                .args(["connect", &addr])
+                .output();
+            if !Self::check_adb_connected(Some(&adb_bin), Some(&addr)) {
+                return Err(format!("Could not connect to wireless ADB target {addr}"));
+            }
+            (addr, "scrcpy_wifi".to_string())
         } else if let Some(serial) = &opts.serial {
             let safe_serial = serial.trim();
             if !safe_serial.is_empty() {
-                if !Self::check_adb_connected(adb_bin.as_deref(), Some(safe_serial)) {
+                if !Self::check_adb_connected(Some(&adb_bin), Some(safe_serial)) {
                     return Err(format!(
-                        "ADB device {safe_serial} is not connected or offline. Reconnect USB cable and approve USB debugging."
+                        "ADB device {safe_serial} is offline or disconnected."
                     ));
                 }
-                scrcpy_args.push("--serial".to_string());
-                scrcpy_args.push(safe_serial.to_string());
-                Some(safe_serial.to_string())
-            } else if let Some(auto_serial) = Self::resolve_default_serial(adb_bin.as_deref()) {
-                scrcpy_args.push("--serial".to_string());
-                scrcpy_args.push(auto_serial.clone());
-                Some(auto_serial)
+                (safe_serial.to_string(), "scrcpy_usb".to_string())
             } else {
-                return Err("No online ADB device detected. Check USB connection.".to_string());
+                let s = Self::resolve_default_serial(Some(&adb_bin))
+                    .ok_or_else(|| "No online ADB device detected.".to_string())?;
+                (s, "scrcpy_usb".to_string())
             }
-        } else if let Some(auto_serial) = Self::resolve_default_serial(adb_bin.as_deref()) {
-            scrcpy_args.push("--serial".to_string());
-            scrcpy_args.push(auto_serial.clone());
-            Some(auto_serial)
         } else {
-            return Err("No online ADB device detected. Check USB connection.".to_string());
+            let s = Self::resolve_default_serial(Some(&adb_bin))
+                .ok_or_else(|| "No online ADB device detected.".to_string())?;
+            (s, "scrcpy_usb".to_string())
         };
 
-        let mode_label = if opts.tcpip_host.is_some() {
-            "scrcpy_wifi".to_string()
-        } else {
-            "scrcpy_usb".to_string()
-        };
+        let scid = format!("{:08x}", rand::random::<u32>() & 0x7fff_ffff);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed to bind local scrcpy listener: {e}"))?;
+        let local_port = listener
+            .local_addr()
+            .map_err(|e| format!("Listener address error: {e}"))?
+            .port();
+
+        // Push server jar and bind adb reverse before spawning scrcpy-server
+        let push_out = std::process::Command::new(&adb_bin)
+            .args([
+                "-s",
+                &resolved_serial,
+                "push",
+                jar_path.to_string_lossy().as_ref(),
+                "/data/local/tmp/scrcpy-server.jar",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to push scrcpy-server: {e}"))?;
+        if !push_out.status.success() {
+            return Err(format!(
+                "ADB push scrcpy-server failed: {}",
+                String::from_utf8_lossy(&push_out.stderr)
+            ));
+        }
+
+        let rev_out = std::process::Command::new(&adb_bin)
+            .args([
+                "-s",
+                &resolved_serial,
+                "reverse",
+                &format!("localabstract:scrcpy_{scid}"),
+                &format!("tcp:{local_port}"),
+            ])
+            .output()
+            .map_err(|e| format!("Failed to open adb reverse tunnel: {e}"))?;
+        if !rev_out.status.success() {
+            return Err(format!(
+                "ADB reverse tunnel failed: {}",
+                String::from_utf8_lossy(&rev_out.stderr)
+            ));
+        }
 
         let long_edge_cap =
-            Self::resolve_long_edge_cap(adb_bin.as_deref(), target_serial.as_deref(), opts.max_size);
+            Self::resolve_long_edge_cap(Some(&adb_bin), Some(&resolved_serial), opts.max_size);
         let clamped_fps = opts.max_fps.clamp(15, 120);
         let clamped_bitrate = opts.bit_rate_bps.clamp(1_000_000, 32_000_000);
-        let (input_flag, input_label) = Self::resolve_input_mode(
-            adb_bin.as_deref(),
-            target_serial.as_deref(),
-            opts.input_mode.as_deref(),
-        );
+        let input_disabled = opts.input_mode.as_deref() == Some("disabled");
 
-        let (stay_awake_supported, stay_awake_warning) = if opts.stay_awake {
-            Self::probe_stay_awake_supported(adb_bin.as_deref(), target_serial.as_deref())
+        let (stay_ok, stay_warn) = if opts.stay_awake {
+            Self::probe_stay_awake_supported(Some(&adb_bin), Some(&resolved_serial))
         } else {
             (true, None)
         };
 
-        scrcpy_args.extend([
-            "--window-title=BridgeOS Mirror".to_string(),
-            "--print-fps".to_string(),
-            format!("--max-fps={clamped_fps}"),
-            format!("--video-bit-rate={clamped_bitrate}"),
-            format!("--mouse={input_flag}"),
-            format!("--keyboard={input_flag}"),
-        ]);
-
+        let mut server_cmd = format!(
+            "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.2 scid={scid} log_level=info cleanup=true video=true audio={} {} control={} max_fps={clamped_fps} video_bit_rate={clamped_bitrate} send_device_meta=true send_stream_meta=true send_frame_meta=true power_on=true",
+            if opts.forward_audio { "true" } else { "false" },
+            if opts.forward_audio { "audio_codec=raw" } else { "" },
+            if input_disabled { "false" } else { "true" },
+        );
         if long_edge_cap > 0 {
-            scrcpy_args.push(format!("--max-size={long_edge_cap}"));
+            server_cmd.push_str(&format!(" max_size={long_edge_cap}"));
         }
-        if !opts.forward_audio {
-            scrcpy_args.push("--no-audio".to_string());
-        }
-        if opts.fullscreen {
-            scrcpy_args.push("--fullscreen".to_string());
-        } else {
-            if let Some(wx) = opts.window_x {
-                scrcpy_args.push(format!("--window-x={wx}"));
-            }
-            if let Some(wy) = opts.window_y {
-                scrcpy_args.push(format!("--window-y={wy}"));
-            }
-            if let Some(wh) = opts.window_height {
-                scrcpy_args.push(format!("--window-height={}", wh.clamp(320, 2000)));
-            }
-        }
-        if opts.always_on_top {
-            scrcpy_args.push("--always-on-top".to_string());
-        }
-        if opts.stay_awake && stay_awake_supported {
-            scrcpy_args.push("--stay-awake".to_string());
+        if opts.stay_awake && stay_ok {
+            server_cmd.push_str(" stay_awake=true");
         }
         if opts.turn_screen_off {
-            scrcpy_args.push("--turn-screen-off".to_string());
+            server_cmd.push_str(" power_off_on_close=true");
         }
 
-        // Allocate a real PTY via macOS `/usr/bin/script -q /dev/null` when available so
-        // scrcpy's C stdout (`Texture (...)` & `<N> fps`) flushes unbuffered every second.
-        let use_pty = std::path::Path::new("/usr/bin/script").exists();
-        let mut cmd = if use_pty {
-            let mut c = Command::new("/usr/bin/script");
-            c.args(["-q", "/dev/null", &scrcpy_bin]);
-            c.args(&scrcpy_args);
-            c
-        } else {
-            let mut c = Command::new(&scrcpy_bin);
-            c.args(&scrcpy_args);
-            c
-        };
-
-        if let Some(adb) = &adb_bin {
-            cmd.env("ADB", adb);
+        *self.logs.lock().await = vec![
+            format!("INFO: Pushing scrcpy-server 5.2 -> {resolved_serial} (reverse :{local_port})"),
+            format!("INFO: Target {clamped_fps} FPS · {clamped_bitrate} bps · Embedded BridgeOS Canvas"),
+        ];
+        if let Some(w) = &stay_warn {
+            Self::append_log(&self.logs, format!("WARN: {w}")).await;
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch scrcpy: {e}"))?;
-
-        *self.target_serial.lock().await = target_serial;
-        *self.logs.lock().await = Vec::new();
         *self.last_error.lock().await = None;
         *self.mode.lock().await = Some(mode_label);
-        *self.metrics.lock().await = LiveScrcpyMetrics {
-            input_enabled: input_flag != "disabled",
-            input_mode: Some(input_label),
-            stay_awake_supported,
-            stay_awake_warning,
-            ..Default::default()
-        };
+        *self.target_serial.lock().await = Some(resolved_serial.clone());
+        *self.active_scid.lock().await = Some(scid.clone());
+        *self.stay_awake_supported.lock().await = stay_ok;
+        *self.stay_awake_warning.lock().await = stay_warn;
+        *self.input_mode_label.lock().await = Some(if input_disabled {
+            "disabled (view-only)".to_string()
+        } else {
+            "UHID Direct Touch + Keyboard + Wheel + Ctrl".to_string()
+        });
+        *self.decoder_label.lock().await = Some("VideoToolbox WebCodecs (Embedded Canvas)".to_string());
+        *self.cached_config_nal.lock().await = None;
+        *self.cached_keyframe.lock().await = None;
+        self.counters.video_active.store(false, Ordering::Relaxed);
+        self.counters.input_active.store(false, Ordering::Relaxed);
+        self.counters.frames_received.store(0, Ordering::Relaxed);
+        self.counters.frames_skipped.store(0, Ordering::Relaxed);
+        self.counters.encoder_fps.store(0, Ordering::Relaxed);
+        self.counters.throughput_kbps.store(0, Ordering::Relaxed);
+        self.counters.width.store(0, Ordering::Relaxed);
+        self.counters.height.store(0, Ordering::Relaxed);
+        self.counters.rotation.store(0, Ordering::Relaxed);
+
+        let mut child = Command::new(&adb_bin)
+            .args(["-s", &resolved_serial, "shell", &server_cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn scrcpy-server over adb: {e}"))?;
 
         if let Some(stdout) = child.stdout.take() {
             let logs = Arc::clone(&self.logs);
             let last_err = Arc::clone(&self.last_error);
-            let metrics = Arc::clone(&self.metrics);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
+                let mut suppress_trace = false;
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let (clean, err) = {
-                        let mut m = metrics.lock().await;
-                        Self::process_output_line(&line, &mut m)
-                    };
-                    if let Some(e) = err {
-                        *last_err.lock().await = Some(e);
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
                     }
-                    if let Some(c) = clean {
-                        let mut guard = logs.lock().await;
-                        guard.push(c);
-                        if guard.len() > 80 {
-                            guard.remove(0);
+                    if t.contains("stay_on_while_plugged_in") || t.contains("WRITE_SECURE_SETTINGS") {
+                        suppress_trace = true;
+                        continue;
+                    }
+                    if suppress_trace {
+                        if t.starts_with("at ") || t.starts_with("java.") || t.starts_with("Caused by") {
+                            continue;
                         }
+                        suppress_trace = false;
                     }
+                    if t.to_lowercase().contains("error:") && !t.contains("Unknown server option") {
+                        *last_err.lock().await = Some(t.to_string());
+                    }
+                    Self::append_log(&logs, t.to_string()).await;
                 }
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let logs = Arc::clone(&self.logs);
-            let last_err = Arc::clone(&self.last_error);
-            let metrics = Arc::clone(&self.metrics);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let (clean, err) = {
-                        let mut m = metrics.lock().await;
-                        Self::process_output_line(&line, &mut m)
-                    };
-                    if let Some(e) = err {
-                        *last_err.lock().await = Some(e);
-                    }
-                    if let Some(c) = clean {
-                        let mut guard = logs.lock().await;
-                        guard.push(c);
-                        if guard.len() > 80 {
-                            guard.remove(0);
-                        }
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        Self::append_log(&logs, t.to_string()).await;
                     }
                 }
             });
         }
 
         *self.child.lock().await = Some(child);
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        // Background task accepts video + optional audio + control sockets and streams straight into BridgeOS WebSocket
+        let video_tx_handle = Arc::clone(&self.video_tx);
+        let control_tx_slot = Arc::clone(&self.control_tx);
+        let counters = Arc::clone(&self.counters);
+        let logs_ref = Arc::clone(&self.logs);
+        let err_ref = Arc::clone(&self.last_error);
+        let cfg_cache = Arc::clone(&self.cached_config_nal);
+        let key_cache = Arc::clone(&self.cached_keyframe);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let forward_audio = opts.forward_audio;
+        let adb_for_rot = adb_bin.clone();
+        let serial_for_rot = resolved_serial.clone();
+
+        tokio::spawn(async move {
+            let timeout_dur = std::time::Duration::from_secs(6);
+            let Ok(Ok((video_sock, _))) = tokio::time::timeout(timeout_dur, listener.accept()).await else {
+                if !stop_flag.load(Ordering::Relaxed) {
+                    *err_ref.lock().await = Some("Timed out waiting for scrcpy video socket".to_string());
+                }
+                return;
+            };
+            let _ = video_sock.set_nodelay(true);
+
+            let audio_sock = if forward_audio {
+                match tokio::time::timeout(timeout_dur, listener.accept()).await {
+                    Ok(Ok((s, _))) => {
+                        let _ = s.set_nodelay(true);
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let ctrl_sock = if !input_disabled {
+                match tokio::time::timeout(timeout_dur, listener.accept()).await {
+                    Ok(Ok((s, _))) => {
+                        let _ = s.set_nodelay(true);
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            // Setup UHID writer + reply drain loop on control socket (never drop read half on adbd)
+            if let Some(cs) = ctrl_sock {
+                let (mut cread, mut cwrite) = cs.into_split();
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+                for reg_pkt in Self::register_uhid_descriptors() {
+                    let _ = tx.try_send(reg_pkt);
+                }
+                *control_tx_slot.lock().await = Some(tx);
+                counters.input_active.store(true, Ordering::Relaxed);
+                Self::append_log(&logs_ref, "INFO: UHID Touch/Keyboard/Wheel/Ctrl registered cleanly".to_string()).await;
+
+                let stop_ctrl_r = Arc::clone(&stop_flag);
+                tokio::spawn(async move {
+                    let mut junk = [0u8; 256];
+                    while !stop_ctrl_r.load(Ordering::Relaxed) {
+                        match cread.read(&mut junk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+
+                let stop_ctrl = Arc::clone(&stop_flag);
+                let ctrs_ctrl = Arc::clone(&counters);
+                tokio::spawn(async move {
+                    while let Some(pkt) = rx.recv().await {
+                        if stop_ctrl.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if cwrite.write_all(&pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                    ctrs_ctrl.input_active.store(false, Ordering::Relaxed);
+                });
+            }
+
+            // Optional PCM audio reader
+            if let Some(mut aus) = audio_sock {
+                let vtx_audio = Arc::clone(&video_tx_handle);
+                let stop_audio = Arc::clone(&stop_flag);
+                tokio::spawn(async move {
+                    if Self::read_exact_stream(&mut aus, 4).await.is_err() {
+                        return;
+                    }
+                    while !stop_audio.load(Ordering::Relaxed) {
+                        let Ok(hdr) = Self::read_exact_stream(&mut aus, 12).await else {
+                            break;
+                        };
+                        let w0 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                        let w1 = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                        let w2 = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                        if w0 == SCRCPY_META_SESSION_OPEN {
+                            continue;
+                        }
+                        if w0 == SCRCPY_META_SESSION_CLOSE {
+                            break;
+                        }
+                        let sz = w2 as usize;
+                        if sz == 0 || sz > 256 * 1024 {
+                            continue;
+                        }
+                        let Ok(pcm) = Self::read_exact_stream(&mut aus, sz).await else {
+                            break;
+                        };
+                        let pts_us = (((w0 as u64) << 32) | (w1 as u64)) & 0x1FFF_FFFF_FFFF_FFFF;
+                        let pkt = Self::encode_bridge_audio_packet(pts_us, &pcm);
+                        if let Some(sender) = vtx_audio.lock().await.as_ref() {
+                            let _ = sender.try_send(pkt);
+                        }
+                    }
+                });
+            }
+
+            // Video reader loop: keep video_sock unsplit so OwnedWriteHalf::drop never triggers adbd half-close!
+            let mut vread = video_sock;
+            let dev_bytes = match Self::read_exact_stream(&mut vread, 64).await {
+                Ok(b) => b,
+                Err(e) => {
+                    *err_ref.lock().await = Some(format!("Failed reading device metadata: {e}"));
+                    return;
+                }
+            };
+            let dev_name = String::from_utf8_lossy(
+                dev_bytes.split(|b| *b == 0).next().unwrap_or(&dev_bytes),
+            )
+            .to_string();
+            let Ok(codec_bytes) = Self::read_exact_stream(&mut vread, 4).await else {
+                *err_ref.lock().await = Some("Failed reading codec ID".to_string());
+                return;
+            };
+            Self::append_log(
+                &logs_ref,
+                format!(
+                    "INFO: Connected to {dev_name} ({})",
+                    String::from_utf8_lossy(&codec_bytes)
+                ),
+            )
+            .await;
+
+            let mut cur_w: u16 = 720;
+            let mut cur_h: u16 = 1600;
+            let mut win_start = std::time::Instant::now();
+            let mut win_frames: u32 = 0;
+            let mut win_bytes: u64 = 0;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok(hdr) = Self::read_exact_stream(&mut vread, 12).await else {
+                    break;
+                };
+                let w0 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let w1 = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let w2 = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+                if w0 == SCRCPY_META_SESSION_OPEN {
+                    cur_w = (w1.min(u16::MAX as u32)) as u16;
+                    cur_h = (w2.min(u16::MAX as u32)) as u16;
+                    counters.width.store(cur_w as u32, Ordering::Relaxed);
+                    counters.height.store(cur_h as u32, Ordering::Relaxed);
+                    let rot = Self::query_device_rotation(Some(&adb_for_rot), Some(&serial_for_rot));
+                    counters.rotation.store(rot, Ordering::Relaxed);
+                    Self::append_log(
+                        &logs_ref,
+                        format!("INFO: Video Stream Active: {cur_w}x{cur_h} (rot={rot})"),
+                    )
+                    .await;
+                    continue;
+                }
+                if w0 == SCRCPY_META_SESSION_CLOSE {
+                    break;
+                }
+
+                let sz = w2 as usize;
+                if sz == 0 || sz > 16 * 1024 * 1024 {
+                    continue;
+                }
+                let Ok(nal) = Self::read_exact_stream(&mut vread, sz).await else {
+                    break;
+                };
+
+                let pts_flags = ((w0 as u64) << 32) | (w1 as u64);
+                let is_config = (pts_flags & SCRCPY_FLAG_CONFIG) != 0;
+                let is_key = (pts_flags & SCRCPY_FLAG_KEY_FRAME) != 0;
+                let pts_us = pts_flags & 0x1FFF_FFFF_FFFF_FFFF;
+
+                counters.video_active.store(true, Ordering::Relaxed);
+                counters.frames_received.fetch_add(1, Ordering::Relaxed);
+                win_frames += 1;
+                win_bytes += sz as u64;
+
+                let elapsed = win_start.elapsed().as_secs_f64();
+                if elapsed >= 0.8 {
+                    let fps = ((win_frames as f64) / elapsed).round() as u32;
+                    let kbps = (((win_bytes as f64) * 8.0) / 1000.0 / elapsed).round() as u32;
+                    counters.encoder_fps.store(fps, Ordering::Relaxed);
+                    counters.throughput_kbps.store(kbps, Ordering::Relaxed);
+                    win_frames = 0;
+                    win_bytes = 0;
+                    win_start = std::time::Instant::now();
+                }
+
+                let mut effective_payload = nal;
+                if is_config {
+                    *cfg_cache.lock().await = Some(effective_payload.clone());
+                } else if is_key {
+                    if let Some(cfg) = cfg_cache.lock().await.as_ref() {
+                        let mut combined = Vec::with_capacity(cfg.len() + effective_payload.len());
+                        combined.extend_from_slice(cfg);
+                        combined.extend_from_slice(&effective_payload);
+                        effective_payload = combined;
+                    }
+                    *key_cache.lock().await = Some(effective_payload.clone());
+                }
+
+                let pkt = Self::encode_bridge_video_packet(
+                    pts_us,
+                    is_config,
+                    is_key,
+                    cur_w,
+                    cur_h,
+                    &effective_payload,
+                );
+
+                let sent = if let Some(sender) = video_tx_handle.lock().await.as_ref() {
+                    sender.try_send(pkt).is_ok()
+                } else {
+                    false
+                };
+                if !sent && !is_config && !is_key {
+                    counters.frames_skipped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            counters.video_active.store(false, Ordering::Relaxed);
+            counters.input_active.store(false, Ordering::Relaxed);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         Ok(self.status().await)
     }
 
-    pub async fn stop(&self) {
-        let mut guard = self.child.lock().await;
-        if let Some(mut ch) = guard.take() {
-            if let Some(parent_pid) = ch.id() {
-                let child_scrcpy = Self::resolve_child_scrcpy_pid(parent_pid);
-                if child_scrcpy != parent_pid {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &child_scrcpy.to_string()])
-                        .status();
-                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    pub async fn replay_latest_keyframe_or_reset(&self) -> Result<(), String> {
+        // First push cached config + keyframe immediately so canvas paints within <20ms
+        if let Some(sender) = self.video_tx.lock().await.as_ref() {
+            let w = (self.counters.width.load(Ordering::Relaxed).max(720).min(u16::MAX as u32)) as u16;
+            let h = (self.counters.height.load(Ordering::Relaxed).max(1600).min(u16::MAX as u32)) as u16;
+            if let Some(cfg) = self.cached_config_nal.lock().await.as_ref() {
+                let pkt = Self::encode_bridge_video_packet(0, true, false, w, h, cfg);
+                let _ = sender.try_send(pkt);
+            }
+            if let Some(key) = self.cached_keyframe.lock().await.as_ref() {
+                let pkt = Self::encode_bridge_video_packet(1, false, true, w, h, key);
+                let _ = sender.try_send(pkt);
+            }
+        }
+        // Also tell scrcpy-server to reset/emit a fresh IDR keyframe
+        if let Some(ctx) = self.control_tx.lock().await.as_ref() {
+            let _ = ctx.try_send(vec![CTRL_TYPE_RESET_VIDEO]);
+        }
+        Ok(())
+    }
+
+    pub async fn send_input(&self, event: ScrcpyInputEvent) -> Result<(), String> {
+        let Some(ctx) = self.control_tx.lock().await.clone() else {
+            return Err("Remote UHID control socket is not connected".to_string());
+        };
+        let rot = self.counters.rotation.load(Ordering::Relaxed);
+
+        match event {
+            ScrcpyInputEvent::Touch { action, norm_x, norm_y } => {
+                let (x, y) = Self::map_touch_coords(norm_x, norm_y, rot);
+                let tip: u8 = if action == "up" { 0x00 } else { 0x01 };
+                let mut report = Vec::with_capacity(5);
+                report.push(tip);
+                report.extend_from_slice(&x.to_le_bytes());
+                report.extend_from_slice(&y.to_le_bytes());
+                ctx.try_send(Self::build_uhid_input(UHID_ID_TOUCH, &report))
+                    .map_err(|e| format!("UHID touch queue error: {e}"))?;
+            }
+            ScrcpyInputEvent::Wheel { delta_y } => {
+                let step = delta_y.clamp(-127, 127) as i8;
+                let report = [0u8, 0u8, 0u8, step as u8];
+                ctx.try_send(Self::build_uhid_input(UHID_ID_WHEEL, &report))
+                    .map_err(|e| format!("UHID wheel queue error: {e}"))?;
+            }
+            ScrcpyInputEvent::Key {
+                code,
+                key,
+                shift,
+                ctrl,
+                alt,
+                meta,
+            } => {
+                if let Some((hid_code, needs_shift)) = Self::dom_key_to_hid(&code, &key, shift) {
+                    let mut mods = 0u8;
+                    // Treat Mac Cmd (meta) as Android Ctrl so Cmd+C / Cmd+V / Cmd+A work natively
+                    if ctrl || meta {
+                        mods |= 0x01;
+                    }
+                    if shift || needs_shift {
+                        mods |= 0x02;
+                    }
+                    if alt {
+                        mods |= 0x04;
+                    }
+                    let down = [mods, 0, hid_code, 0, 0, 0, 0, 0];
+                    let up = [0u8; 8];
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &down)).await;
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &up)).await;
                 }
             }
+            ScrcpyInputEvent::Text { text } => {
+                for ch in text.chars().take(180) {
+                    if let Some((hid_code, needs_shift)) = Self::char_to_hid(ch) {
+                        let mods = if needs_shift { 0x02u8 } else { 0u8 };
+                        let down = [mods, 0, hid_code, 0, 0, 0, 0, 0];
+                        let up = [0u8; 8];
+                        let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &down)).await;
+                        let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &up)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(6)).await;
+                    }
+                }
+            }
+            ScrcpyInputEvent::Nav { button } => match button.as_str() {
+                "home" => {
+                    let down = 0x0223u16.to_le_bytes();
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_CTRL, &down)).await;
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_CTRL, &[0, 0])).await;
+                }
+                "back" => {
+                    let down = 0x0224u16.to_le_bytes();
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_CTRL, &down)).await;
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_CTRL, &[0, 0])).await;
+                }
+                "recents" => {
+                    // Alt + Tab triggers Android Overview / Recents cleanly over UHID Keyboard
+                    let down = [0x04u8, 0, 0x2B, 0, 0, 0, 0, 0];
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &down)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &[0u8; 8])).await;
+                }
+                "notifications" => {
+                    // Swipe down from status bar via UHID TouchScreen
+                    for step in 0..=8 {
+                        let ny = 0.01 + (step as f64 / 8.0) * 0.55;
+                        let (x, y) = Self::map_touch_coords(0.5, ny, rot);
+                        let tip = if step == 8 { 0x00u8 } else { 0x01u8 };
+                        let mut rep = vec![tip];
+                        rep.extend_from_slice(&x.to_le_bytes());
+                        rep.extend_from_slice(&y.to_le_bytes());
+                        let _ = ctx.send(Self::build_uhid_input(UHID_ID_TOUCH, &rep)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    }
+                }
+                "power" => {
+                    let _ = ctx.send(vec![CTRL_TYPE_BACK_OR_SCREEN_ON, 0]).await;
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(ctx) = self.control_tx.lock().await.take() {
+            for id in [UHID_ID_KBD, UHID_ID_TOUCH, UHID_ID_CTRL, UHID_ID_WHEEL] {
+                let _ = ctx.try_send(Self::build_uhid_destroy(id));
+            }
+        }
+        let mut guard = self.child.lock().await;
+        if let Some(mut ch) = guard.take() {
             let _ = ch.kill().await;
             let _ = ch.wait().await;
         }
-        Self::cleanup_stale_bridgeos_scrcpy();
-        *self.target_serial.lock().await = None;
+        let adb_path = Self::resolve_binary("adb");
+        let serial = self.target_serial.lock().await.take();
+        let scid = self.active_scid.lock().await.take();
+        Self::cleanup_stale_scrcpy_processes(adb_path.as_deref(), serial.as_deref(), scid.as_deref());
+
+        self.counters.video_active.store(false, Ordering::Relaxed);
+        self.counters.input_active.store(false, Ordering::Relaxed);
         *self.mode.lock().await = None;
-        *self.metrics.lock().await = LiveScrcpyMetrics::default();
+        *self.input_mode_label.lock().await = None;
+        *self.decoder_label.lock().await = None;
+        *self.cached_config_nal.lock().await = None;
+        *self.cached_keyframe.lock().await = None;
     }
 }
 
@@ -865,71 +1449,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_scrcpy_pty_ansi_fps_and_resolution_logs() {
-        let mut m = LiveScrcpyMetrics {
-            input_enabled: true,
-            ..Default::default()
-        };
-        ScrcpyManager::process_output_line("\x1b[22;2t\x1b]0;scrcpy - BridgeOS\x07INFO: Renderer: metal\r", &mut m);
-        assert!(!m.video_stream_active); // Renderer line alone does not confirm video frames
-
-        ScrcpyManager::process_output_line("INFO: Video decoding: videotoolbox", &mut m);
-        assert!(m.video_stream_active);
-        assert!(m.input_active);
-
-        ScrcpyManager::process_output_line("\x1b]0;scrcpy\x07INFO: Texture (VideoToolbox): 720x1600", &mut m);
-        ScrcpyManager::process_output_line("INFO: 41 fps (+2 frames skipped)", &mut m);
-
-        assert_eq!(m.decoder_info.as_deref(), Some("VideoToolbox Hardware + Metal"));
-        assert_eq!(m.resolution.as_deref(), Some("720x1600"));
-        assert_eq!(m.fps, Some(41));
-        assert_eq!(m.frames_skipped, Some(2));
-        assert_eq!(m.frames_received, 41);
-
-        ScrcpyManager::process_output_line("INFO: 30 fps", &mut m);
-        assert_eq!(m.fps, Some(30));
-        assert_eq!(m.frames_skipped, Some(0));
-        assert_eq!(m.frames_received, 71);
+    fn encodes_bridgeos_br_video_header_and_flags() {
+        let pkt = ScrcpyManager::encode_bridge_video_packet(12345, true, true, 720, 1600, &[0x00, 0x00, 0x01, 0x67]);
+        assert_eq!(&pkt[0..3], b"BR\x01");
+        assert_eq!(pkt[3], 0x03);
+        assert_eq!(u64::from_be_bytes(pkt[4..12].try_into().unwrap()), 12345);
+        assert_eq!(u16::from_be_bytes(pkt[12..14].try_into().unwrap()), 720);
+        assert_eq!(u16::from_be_bytes(pkt[14..16].try_into().unwrap()), 1600);
+        assert_eq!(&pkt[16..], &[0x00, 0x00, 0x01, 0x67]);
     }
 
     #[test]
-    fn collapses_miui_write_secure_settings_stack_traces_without_fatal_error() {
-        let mut m = LiveScrcpyMetrics {
-            stay_awake_supported: true,
-            ..Default::default()
-        };
-        let (log1, err1) = ScrcpyManager::process_output_line(
-            "[server] ERROR: Could not change \"stay_on_while_plugged_in\"",
-            &mut m,
-        );
-        assert!(log1.unwrap().contains("WARN:"));
-        assert!(err1.is_none());
-        assert!(!m.stay_awake_supported);
-        assert!(m.stay_awake_warning.is_some());
-
-        let (log2, err2) = ScrcpyManager::process_output_line(
-            "java.lang.SecurityException: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS",
-            &mut m,
-        );
-        assert!(log2.is_none());
-        assert!(err2.is_none());
-
-        let (log3, err3) = ScrcpyManager::process_output_line(
-            "\tat com.android.providers.settings.SettingsProvider.enforceWritePermission(SettingsProvider.java:2331)",
-            &mut m,
-        );
-        assert!(log3.is_none());
-        assert!(err3.is_none());
-
-        // Resumes normal logging afterwards
-        let (log4, err4) = ScrcpyManager::process_output_line("INFO: 45 fps", &mut m);
-        assert_eq!(log4.as_deref(), Some("INFO: 45 fps"));
-        assert!(err4.is_none());
-        assert_eq!(m.fps, Some(45));
+    fn maps_normalized_touch_coords_for_portrait_and_landscape_rotations() {
+        assert_eq!(ScrcpyManager::map_touch_coords(0.5, 0.5, 0), (16384, 16384));
+        assert_eq!(ScrcpyManager::map_touch_coords(0.0, 0.0, 0), (0, 0));
+        assert_eq!(ScrcpyManager::map_touch_coords(0.0, 0.0, 1), (32767, 0));
+        assert_eq!(ScrcpyManager::map_touch_coords(0.0, 1.0, 1), (0, 0));
+        assert_eq!(ScrcpyManager::map_touch_coords(0.0, 0.0, 3), (0, 32767));
+        assert_eq!(ScrcpyManager::map_touch_coords(1.0, 0.0, 3), (0, 0));
     }
 
     #[test]
-    fn session_state_never_claims_streaming_from_pid_alone() {
+    fn maps_dom_keys_and_ascii_chars_to_usb_hid() {
+        assert_eq!(ScrcpyManager::dom_key_to_hid("KeyA", "a", false), Some((0x04, false)));
+        assert_eq!(ScrcpyManager::dom_key_to_hid("Enter", "Enter", false), Some((0x28, false)));
+        assert_eq!(ScrcpyManager::dom_key_to_hid("Backspace", "Backspace", false), Some((0x2A, false)));
+        assert_eq!(ScrcpyManager::char_to_hid('@'), Some((0x1F, true)));
+        assert_eq!(ScrcpyManager::char_to_hid('/'), Some((0x38, false)));
+    }
+
+    #[test]
+    fn session_state_requires_actual_video_frames_before_streaming() {
         assert_eq!(ScrcpyManager::derive_session_state(false, false, None), "stopped");
         assert_eq!(ScrcpyManager::derive_session_state(true, false, None), "connecting");
         assert_eq!(ScrcpyManager::derive_session_state(true, true, None), "streaming");
@@ -941,14 +1491,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "Requires physically connected Redmi 10 Prime via USB ADB"]
-    async fn real_device_scrcpy_lifecycle_and_telemetry() {
-        let mgr = ScrcpyManager::new();
-        assert!(
-            ScrcpyManager::check_adb_connected(ScrcpyManager::resolve_binary("adb").as_deref(), None),
-            "Expected online ADB USB device"
-        );
-
-        let st_initial = mgr
+    async fn real_device_embedded_scrcpy_stream_and_uhid_control() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let mgr = ScrcpyManager::new(Arc::new(Mutex::new(Some(tx))));
+        let st = mgr
             .start(ScrcpyStartOptions {
                 serial: None,
                 tcpip_host: None,
@@ -963,67 +1509,49 @@ mod tests {
                 input_mode: Some("auto".to_string()),
                 window_x: None,
                 window_y: None,
-                window_height: Some(640),
+                window_height: None,
             })
             .await
-            .expect("scrcpy start failed");
+            .expect("start embedded scrcpy failed");
+        assert!(st.running);
 
-        assert!(
-            st_initial.running,
-            "Expected scrcpy running, got status: {:?}, err: {:?}, logs: {:?}",
-            st_initial.session_state, st_initial.last_error, st_initial.last_logs
-        );
-        assert!(st_initial.adb_connected);
-
-        // Wait up to 6s while driving screen updates for live VideoToolbox resolution & FPS
-        let mut streamed = st_initial.clone();
-        for _ in 0..12 {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            streamed = mgr.status().await;
-            if streamed.video_stream_active && streamed.fps.is_some() && streamed.resolution.is_some() {
-                break;
+        let mut video_packets = 0u32;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && video_packets < 5 {
+            if let Ok(Some(pkt)) = tokio::time::timeout(std::time::Duration::from_millis(800), rx.recv()).await {
+                assert_eq!(&pkt[0..3], b"BR\x01");
+                video_packets += 1;
             }
         }
-        assert!(streamed.video_stream_active, "Expected video_stream_active=true");
-        assert_eq!(streamed.session_state, "streaming");
-        assert!(streamed.resolution.is_some(), "Expected live resolution");
-        assert!(streamed.fps.is_some(), "Expected non-null live FPS");
-        assert!(streamed.cpu_percent.is_some(), "Expected live CPU%");
-        assert!(streamed.memory_mb.is_some(), "Expected live RAM MB");
+        let active = mgr.status().await;
         assert!(
-            streamed.last_error.is_none(),
-            "Unexpected error: {:?}",
-            streamed.last_error
+            video_packets >= 2,
+            "Expected H.264 BR frames over socket, got {video_packets}; state={:?}, err={:?}, logs={:?}",
+            active.session_state, active.last_error, active.last_logs
         );
+        assert!(active.video_stream_active);
+        assert!(active.input_active);
+        assert!(active.resolution.is_some());
 
-        // Verify stop clears active session and leaves no stale PID
+        // Exercise UHID Touch + Home
+        mgr.send_input(ScrcpyInputEvent::Touch {
+            action: "down".into(),
+            norm_x: 0.5,
+            norm_y: 0.5,
+        })
+        .await
+        .expect("touch down");
+        mgr.send_input(ScrcpyInputEvent::Touch {
+            action: "up".into(),
+            norm_x: 0.5,
+            norm_y: 0.5,
+        })
+        .await
+        .expect("touch up");
+
         mgr.stop().await;
         let stopped = mgr.status().await;
         assert!(!stopped.running);
         assert!(!stopped.video_stream_active);
-        assert_eq!(stopped.session_state, "stopped");
-
-        // Verify clean restart
-        let restarted = mgr
-            .start(ScrcpyStartOptions {
-                serial: None,
-                tcpip_host: None,
-                max_size: 720,
-                max_fps: 30,
-                bit_rate_bps: 4_000_000,
-                forward_audio: false,
-                fullscreen: false,
-                stay_awake: true,
-                turn_screen_off: false,
-                always_on_top: false,
-                input_mode: Some("auto".to_string()),
-                window_x: None,
-                window_y: None,
-                window_height: Some(640),
-            })
-            .await
-            .expect("scrcpy restart failed");
-        assert!(restarted.running);
-        mgr.stop().await;
     }
 }

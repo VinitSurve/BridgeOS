@@ -85,6 +85,10 @@ impl TransportManager {
             .ok_or_else(|| "Local video relay server not initialized".to_string())
     }
 
+    pub fn video_tx_handle(&self) -> Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> {
+        Arc::clone(&self.video_tx)
+    }
+
     pub fn start_local_video_server(&self) {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let video_tx_ref = Arc::clone(&self.video_tx);
@@ -101,6 +105,7 @@ impl TransportManager {
             *endpoint_ref.lock().await = Some(VideoStreamEndpoint { url });
 
             while let Ok((stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
                 let expected_query = format!("token={token}");
                 let vtx_ref = Arc::clone(&video_tx_ref);
                 tauri::async_runtime::spawn(async move {
@@ -122,8 +127,8 @@ impl TransportManager {
 
                     if let Ok(ws) = ws_res {
                         let (mut write, _read) = ws.split();
-                        // Bounded 4-frame queue: prevents latency accumulation if WebKit slows down
-                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+                        // Bounded 16-frame queue: prevents latency accumulation if WebKit slows down
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
                         *vtx_ref.lock().await = Some(tx);
                         while let Some(frame) = rx.recv().await {
                             if write.send(Message::Binary(frame.into())).await.is_err() {

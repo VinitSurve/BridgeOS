@@ -128,6 +128,7 @@ export function App() {
   const authStateRef = useRef<SessionAuthState>("unauthenticated");
   const transportModeRef = useRef<TransportMode>("disconnected");
   const adbDevicesRef = useRef<AdbDeviceInfo[]>([]);
+  const scrcpyRunningRef = useRef(false);
   const transferFlagsRef = useRef<Map<string, "active" | "paused" | "cancelled">>(new Map());
   const lastTargetRef = useRef<{ mode: "usb"; serial: string } | { mode: "lan"; host: string; port: number } | null>(null);
   const manualDisconnectRef = useRef<boolean>(false);
@@ -152,6 +153,10 @@ export function App() {
   useEffect(() => {
     adbDevicesRef.current = adbDevices;
   }, [adbDevices]);
+
+  useEffect(() => {
+    scrcpyRunningRef.current = Boolean(scrcpyStatus?.running);
+  }, [scrcpyStatus]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -639,20 +644,26 @@ export function App() {
       videoDecoderRef.current = new H264CanvasDecoder({
         onMetrics: (m) => {
           setDecodedMetrics(m);
-          setRemoteControlActive(true);
-          setRemoteDiagnostics((prev) => ({
-            ...prev,
-            running: true,
-            width: m.width,
-            height: m.height,
-            fps: m.fps,
-            bitrateBps: m.bitrateBps,
-            framesDropped: m.framesDropped,
-            latencyMs: rttMsRef.current ?? m.decodeTimeMs,
-          }));
+          if (!scrcpyRunningRef.current) {
+            setRemoteControlActive(true);
+            setRemoteDiagnostics((prev) => ({
+              ...prev,
+              running: true,
+              width: m.width,
+              height: m.height,
+              fps: m.fps,
+              bitrateBps: m.bitrateBps,
+              framesDropped: m.framesDropped,
+              latencyMs: rttMsRef.current ?? m.decodeTimeMs,
+            }));
+          }
         },
         onRequestKeyframe: () => {
-          sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+          if (scrcpyRunningRef.current) {
+            desktopApi.requestScrcpyKeyframe().catch(() => {});
+          } else {
+            sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+          }
         },
       });
     }
@@ -1062,6 +1073,43 @@ export function App() {
     }
   };
 
+  const handleAttachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    const changed = videoDecoderRef.current?.isAttachedCanvas(canvas) === false;
+    videoDecoderRef.current?.attachCanvas(canvas);
+    if (canvas && changed) {
+      if (scrcpyRunningRef.current) {
+        desktopApi.requestScrcpyKeyframe().catch(() => {});
+      } else {
+        sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+      }
+    }
+  }, []);
+
+  const handleRequestKeyframe = useCallback(() => {
+    if (scrcpyRunningRef.current) {
+      desktopApi.requestScrcpyKeyframe().catch(() => {});
+    } else {
+      sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+    }
+  }, []);
+
+  const handleStartScrcpy = useCallback(
+    async (opts: Parameters<typeof desktopApi.startScrcpyMirror>[0]) => {
+      videoDecoderRef.current?.reset();
+      setDecodedMetrics(null);
+      const st = await desktopApi.startScrcpyMirror(opts);
+      setScrcpyStatus(st);
+    },
+    [],
+  );
+
+  const handleStopScrcpy = useCallback(async () => {
+    videoDecoderRef.current?.reset();
+    setDecodedMetrics(null);
+    const st = await desktopApi.stopScrcpyMirror();
+    setScrcpyStatus(st);
+  }, []);
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -1070,6 +1118,8 @@ export function App() {
         transportMode={transportMode}
         authState={authState}
         scrcpyStatus={scrcpyStatus}
+        mirrorPresentedFps={decodedMetrics?.renderedFps ?? null}
+        mirrorHasPresentedFrame={Boolean(decodedMetrics?.hasFirstFrame)}
         adbConnected={adbDevices.some((d) => d.state === "device")}
         unreadNotifications={notifications.length}
         activeTransfers={transfers.filter((t) => t.status === "active").length}
@@ -1081,11 +1131,9 @@ export function App() {
           <div className="remote-banner">
             <span>
               {scrcpyStatus?.running
-                ? scrcpyStatus.videoStreamActive
-                  ? `● USB Mirror Streaming Active · ${scrcpyStatus.resolution ?? "VideoToolbox"}${
-                      typeof scrcpyStatus.fps === "number" ? ` @ ${scrcpyStatus.fps} FPS` : ""
-                    }`
-                  : `● Starting Local scrcpy Mirror (PID ${scrcpyStatus.pid ?? "N/A"}) · waiting for video stream…`
+                ? decodedMetrics?.hasFirstFrame
+                  ? `● Embedded USB Mirror Live · ${decodedMetrics.width}×${decodedMetrics.height} @ ${decodedMetrics.renderedFps} FPS`
+                  : `● Starting Embedded Mirror (PID ${scrcpyStatus.pid ?? "N/A"}) · decoding first frame…`
                 : "● Remote Screen Control Active (WebRTC MediaProjection)"}
             </span>
             <button type="button" className="btn btn-danger" onClick={handleEmergencyDisconnect}>
@@ -1108,10 +1156,10 @@ export function App() {
               <span className="pill ok">USB ADB Ready</span>
             )}
             {scrcpyStatus?.running && (
-              <span className={`pill ${scrcpyStatus.videoStreamActive ? "ok" : "warn"}`}>
-                {scrcpyStatus.videoStreamActive
-                  ? `Mirror Live${typeof scrcpyStatus.fps === "number" ? ` · ${scrcpyStatus.fps} FPS` : ""}`
-                  : "Mirror Connecting…"}
+              <span className={`pill ${decodedMetrics?.hasFirstFrame ? "ok" : "warn"}`}>
+                {decodedMetrics?.hasFirstFrame
+                  ? `Mirror Live · ${decodedMetrics.renderedFps} FPS`
+                  : "Mirror Initializing…"}
               </span>
             )}
             <span className={`pill ${connected ? "ok" : "warn"}`}>
@@ -1277,20 +1325,9 @@ export function App() {
               accessibilityEnabled={mirrorAccessibilityEnabled}
               encoderName={mirrorEncoderName}
               streamMode={mirrorStreamMode}
-              onAttachCanvas={(canvas) => {
-                videoDecoderRef.current?.attachCanvas(canvas);
-                if (canvas && remoteControlActive) {
-                  sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
-                }
-              }}
-              onStartScrcpy={async (opts) => {
-                const st = await desktopApi.startScrcpyMirror(opts);
-                setScrcpyStatus(st);
-              }}
-              onStopScrcpy={async () => {
-                const st = await desktopApi.stopScrcpyMirror();
-                setScrcpyStatus(st);
-              }}
+              onAttachCanvas={handleAttachCanvas}
+              onStartScrcpy={handleStartScrcpy}
+              onStopScrcpy={handleStopScrcpy}
               onStartRemoteMirror={async (opts) => {
                 videoDecoderRef.current?.reset();
                 setDecodedMetrics(null);
@@ -1305,7 +1342,7 @@ export function App() {
                 setAndroidMirrorStats(null);
                 await sendMessage("mirror.stop_req", {});
               }}
-              onRequestKeyframe={() => sendMessage("mirror.keyframe_req", {}).catch(() => {})}
+              onRequestKeyframe={handleRequestKeyframe}
               onSendRemoteInput={(event: RemoteInputEvent) =>
                 sendMessage("mirror.input_event", event as unknown as Record<string, unknown>)
               }

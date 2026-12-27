@@ -18,7 +18,12 @@ import {
 } from "lucide-react";
 import type { MirrorDiagnostics, TransportMode } from "@bridgeos/shared-types";
 import type { RemoteInputEvent } from "@bridgeos/protocol";
-import { formatTelemetryMetric, type AdbDeviceInfo, type ScrcpyStatus } from "../services/bridgeClient";
+import {
+  desktopApi,
+  formatTelemetryMetric,
+  type AdbDeviceInfo,
+  type ScrcpyStatus,
+} from "../services/bridgeClient";
 import type { H264DecoderMetrics } from "../services/h264Decoder";
 
 export interface AndroidMirrorPipelineStats {
@@ -94,6 +99,15 @@ export function fitAspectBox(
   return { width: Math.max(120, fitW), height: Math.max(160, fitH) };
 }
 
+function parseResolutionDims(res?: string | null): { w: number; h: number } | null {
+  if (!res) return null;
+  const parts = res.split("x").map((s) => Number(s.trim()));
+  if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0]! > 0 && parts[1]! > 0) {
+    return { w: parts[0]!, h: parts[1]! };
+  }
+  return null;
+}
+
 export function MirrorPage({
   connected,
   pairedCount = 0,
@@ -124,22 +138,23 @@ export function MirrorPage({
   const [maxSize, setMaxSize] = useState(720);
   const [maxFps, setMaxFps] = useState(60);
   const [bitRateMbps, setBitRateMbps] = useState(8);
-  const [forwardAudio, setForwardAudio] = useState(true);
-  const [fullscreenWindow, setFullscreenWindow] = useState(false);
-  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [forwardAudio, setForwardAudio] = useState(false);
   const [turnScreenOff, setTurnScreenOff] = useState(false);
-  const [inputMode, setInputMode] = useState<"auto" | "uhid" | "sdk" | "disabled">("auto");
+  const [inputMode, setInputMode] = useState<"auto" | "disabled">("auto");
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [isViewportFocused, setIsViewportFocused] = useState(false);
   const [stayAwake, setStayAwake] = useState(true);
   const [wifiHost, setWifiHost] = useState("");
   const [keyDraft, setKeyDraft] = useState("");
+  const [showLogs, setShowLogs] = useState(false);
   const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 720, h: 560 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const viewportBoxRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onAttachCanvasRef = useRef(onAttachCanvas);
+  onAttachCanvasRef.current = onAttachCanvas;
   const pointerDownRef = useRef(false);
   const lastMoveSentRef = useRef(0);
   const wheelAccumRef = useRef<{ dx: number; dy: number; normX: number; normY: number; timer: number | null }>({
@@ -156,17 +171,19 @@ export function MirrorPage({
     }
   }, [isRemoteWebRtc]);
 
-  const handleCanvasRef = useCallback(
-    (node: HTMLCanvasElement | null) => {
+  const handleCanvasRef = useCallback((node: HTMLCanvasElement | null) => {
+    if (canvasRef.current !== node) {
       canvasRef.current = node;
-      onAttachCanvas(node);
-    },
-    [onAttachCanvas],
-  );
+      onAttachCanvasRef.current(node);
+    }
+  }, []);
 
   useEffect(() => {
-    return () => onAttachCanvas(null);
-  }, [onAttachCanvas]);
+    return () => {
+      canvasRef.current = null;
+      onAttachCanvasRef.current(null);
+    };
+  }, []);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -212,12 +229,37 @@ export function MirrorPage({
     return { normX, normY };
   };
 
+  const scrcpyActive = Boolean(scrcpyStatus?.running);
+  const usingScrcpyTransport = engine !== "embedded" || scrcpyActive;
+  const isUsingWebRtc = Boolean(remoteStream) || (engine === "embedded" && isRemoteWebRtc && !scrcpyActive);
+  const hasPresentedFrame = Boolean(
+    remoteStream || (decodedMetrics?.hasFirstFrame && decodedMetrics.framesRendered > 0),
+  );
+  const activeStreamRunning = scrcpyActive || mirrorRunning;
+  const canSendInput =
+    (scrcpyActive && Boolean(scrcpyStatus?.inputActive)) ||
+    (mirrorRunning && connected && accessibilityEnabled);
+
   const sendPointer = (action: "down" | "move" | "up", clientX: number, clientY: number, el: HTMLElement) => {
+    if (!activeStreamRunning) return;
     const { normX, normY } = computeNormCoords(clientX, clientY, el);
-    onSendRemoteInput({ kind: "pointer", action, normX, normY, pointerId: 0 });
+    if (scrcpyActive) {
+      desktopApi.sendScrcpyInput({ kind: "touch", action, normX, normY }).catch(() => {});
+    } else {
+      onSendRemoteInput({ kind: "pointer", action, normX, normY, pointerId: 0 });
+    }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLElement>) => {
+    if (!activeStreamRunning) return;
+    if (scrcpyActive) {
+      // Negative browser deltaY means scroll up (towards top); Linux HID wheel + is scroll up
+      const steps = Math.max(-24, Math.min(24, Math.round(-e.deltaY / 24)));
+      if (steps !== 0) {
+        desktopApi.sendScrcpyInput({ kind: "wheel", deltaY: steps }).catch(() => {});
+      }
+      return;
+    }
     const { normX, normY } = computeNormCoords(e.clientX, e.clientY, e.currentTarget);
     const acc = wheelAccumRef.current;
     acc.dx += e.deltaX;
@@ -225,7 +267,6 @@ export function MirrorPage({
     acc.normX = normX;
     acc.normY = normY;
     if (acc.timer === null) {
-      // 210ms cooldown ensures Android's 120ms Accessibility scroll completes with 0 cancellations
       acc.timer = window.setTimeout(() => {
         const deltaX = Math.max(-550, Math.min(550, acc.dx * 2.5));
         const deltaY = Math.max(-550, Math.min(550, acc.dy * 2.5));
@@ -246,6 +287,23 @@ export function MirrorPage({
   };
 
   const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!activeStreamRunning) return;
+    if (scrcpyActive) {
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
+      e.preventDefault();
+      desktopApi
+        .sendScrcpyInput({
+          kind: "key",
+          code: e.code,
+          key: e.key,
+          shift: e.shiftKey,
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          meta: e.metaKey,
+        })
+        .catch(() => {});
+      return;
+    }
     if (!connected || !mirrorRunning) return;
     if (e.metaKey || e.ctrlKey) return;
     if (e.key === "Backspace") {
@@ -263,29 +321,41 @@ export function MirrorPage({
     }
   };
 
-  const activeW = decodedMetrics?.width ?? remoteDiagnostics.width ?? 720;
-  const activeH = decodedMetrics?.height ?? remoteDiagnostics.height ?? 1600;
+  const sendNav = (button: "home" | "back" | "recents" | "notifications" | "power") => {
+    if (scrcpyActive) {
+      desktopApi.sendScrcpyInput({ kind: "nav", button }).catch(() => {});
+    } else {
+      onSendRemoteInput({ kind: "nav", button });
+    }
+  };
+
+  const sendTextDraft = (text: string) => {
+    if (!text) return;
+    if (scrcpyActive) {
+      desktopApi.sendScrcpyInput({ kind: "text", text }).catch(() => {});
+    } else if (connected) {
+      onSendRemoteInput({ kind: "key", action: "press", keyCode: 0, text, metaState: 0 });
+    }
+  };
+
+  const scrcpyResDims = parseResolutionDims(scrcpyStatus?.resolution);
+  const activeW =
+    (decodedMetrics && decodedMetrics.width > 0 ? decodedMetrics.width : null) ??
+    scrcpyResDims?.w ??
+    remoteDiagnostics.width ??
+    720;
+  const activeH =
+    (decodedMetrics && decodedMetrics.height > 0 ? decodedMetrics.height : null) ??
+    scrcpyResDims?.h ??
+    remoteDiagnostics.height ??
+    1600;
   const fitted = fitAspectBox(boxSize.w, boxSize.h, activeW, activeH);
-  const captureFps = androidMirrorStats?.captureFps ?? remoteDiagnostics.fps ?? 0;
-  const encoderFps = androidMirrorStats?.encoderFps ?? captureFps;
-  const receivedFps = decodedMetrics?.receivedFps ?? remoteDiagnostics.fps ?? 0;
-  const decodedFps = decodedMetrics?.fps ?? remoteDiagnostics.fps ?? 0;
-  const renderedFps = decodedMetrics?.renderedFps ?? decodedFps;
-  const activeBitrateMbps =
-    ((decodedMetrics?.bitrateBps ?? remoteDiagnostics.bitrateBps ?? 0) / 1_000_000).toFixed(1);
-  const activeLatency = remoteDiagnostics.latencyMs ?? decodedMetrics?.decodeTimeMs ?? 0;
-  const droppedTotal = (decodedMetrics?.framesDropped ?? 0) + (androidMirrorStats?.droppedFrames ?? 0);
-  const queueDepth = decodedMetrics?.queueDepth ?? androidMirrorStats?.queueDepth ?? 0;
-  const isUsingWebRtc = Boolean(remoteStream) || isRemoteWebRtc;
-  const hasH264Frame = Boolean(decodedMetrics && decodedMetrics.framesDecoded > 0);
-  const readyAdb = adbDevices.find((d) => d.state === "device" && !d.serial.startsWith("adb-")) ??
+
+  const readyAdb =
+    adbDevices.find((d) => d.state === "device" && !d.serial.startsWith("adb-")) ??
     adbDevices.find((d) => d.state === "device");
 
-  const startPrimaryNativeMirror = () => {
-    const winX = typeof window !== "undefined" ? Math.max(20, window.screenX + window.outerWidth + 14) : 100;
-    const winY = typeof window !== "undefined" ? Math.max(40, window.screenY) : 60;
-    const winH = typeof window !== "undefined" ? Math.min(920, Math.max(640, window.outerHeight)) : 800;
-
+  const startScrcpyEmbedded = () => {
     onStartScrcpy({
       ...(engine === "local_usb" && readyAdb?.serial ? { serial: readyAdb.serial } : {}),
       ...(engine === "local_wifi" && wifiHost.trim() ? { tcpipHost: wifiHost.trim() } : {}),
@@ -293,41 +363,53 @@ export function MirrorPage({
       maxFps,
       bitRateBps: bitRateMbps * 1_000_000,
       forwardAudio,
-      fullscreen: fullscreenWindow,
+      fullscreen: false,
       stayAwake,
       turnScreenOff,
-      alwaysOnTop,
       inputMode,
-      windowX: winX,
-      windowY: winY,
-      windowHeight: winH,
     });
   };
 
+  const receivedFramesCount =
+    scrcpyActive ? scrcpyStatus?.framesReceived ?? 0 : decodedMetrics?.framesReceived ?? 0;
+  const decodedFramesCount = decodedMetrics?.framesDecoded ?? 0;
+  const renderedFramesCount = decodedMetrics?.framesRendered ?? 0;
+  const sourceFps = scrcpyActive
+    ? scrcpyStatus?.fps
+    : androidMirrorStats?.encoderFps ?? remoteDiagnostics.fps;
+  const decodedFps = decodedMetrics?.fps;
+  const renderedFps = decodedMetrics?.renderedFps;
+  const bitrateMbpsStr =
+    decodedMetrics && decodedMetrics.bitrateBps > 0
+      ? (decodedMetrics.bitrateBps / 1_000_000).toFixed(1)
+      : scrcpyStatus?.throughputKbps != null
+        ? (scrcpyStatus.throughputKbps / 1000).toFixed(1)
+        : null;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div className="card">
-        <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
           <button
             type="button"
             className={`btn ${engine === "local_usb" ? "btn-primary" : ""}`}
             onClick={() => setEngine("local_usb")}
           >
-            <Zap size={14} /> High-FPS USB Mirror (Metal + VideoToolbox)
+            <Zap size={14} /> USB Mirror (Embedded VideoToolbox)
           </button>
           <button
             type="button"
             className={`btn ${engine === "local_wifi" ? "btn-primary" : ""}`}
             onClick={() => setEngine("local_wifi")}
           >
-            Local Wi-Fi Mirror (Metal + VideoToolbox)
+            Local Wi-Fi Mirror (Embedded)
           </button>
           <button
             type="button"
             className={`btn ${engine === "embedded" ? "btn-primary" : ""}`}
             onClick={() => setEngine("embedded")}
           >
-            <MonitorSmartphone size={14} /> {isRemoteWebRtc ? "Remote WebRTC (Primary)" : "In-App WebRTC / WebCodecs"}
+            <MonitorSmartphone size={14} /> {isRemoteWebRtc ? "Remote WebRTC (Primary)" : "Remote WebRTC"}
           </button>
         </div>
 
@@ -366,15 +448,13 @@ export function MirrorPage({
           </div>
           {engine !== "embedded" ? (
             <div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Input Backend</div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Control Input</div>
               <select
                 className="input"
                 value={inputMode}
-                onChange={(e) => setInputMode(e.target.value as "auto" | "uhid" | "sdk" | "disabled")}
+                onChange={(e) => setInputMode(e.target.value as "auto" | "disabled")}
               >
-                <option value="auto">Auto (UHID / SDK)</option>
-                <option value="uhid">UHID Kernel HID (MIUI Safe)</option>
-                <option value="sdk">SDK Touch (Needs MIUI Toggle)</option>
+                <option value="auto">Direct UHID Touch & Keyboard</option>
                 <option value="disabled">View Only</option>
               </select>
             </div>
@@ -393,7 +473,7 @@ export function MirrorPage({
         </div>
 
         {engine !== "embedded" && (
-          <div style={{ display: "flex", gap: 14, marginTop: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 16, marginTop: 10, flexWrap: "wrap" }}>
             <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
               <input
                 type="checkbox"
@@ -416,544 +496,417 @@ export function MirrorPage({
                 checked={turnScreenOff}
                 onChange={(e) => setTurnScreenOff(e.target.checked)}
               />
-              Turn Phone Display Off
-            </label>
-            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={alwaysOnTop}
-                onChange={(e) => setAlwaysOnTop(e.target.checked)}
-              />
-              Always on Top
-            </label>
-            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={fullscreenWindow}
-                onChange={(e) => setFullscreenWindow(e.target.checked)}
-              />
-              Fullscreen
+              Power Off Phone Display on Stop
             </label>
           </div>
         )}
 
         {engine === "local_wifi" && (
-          <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+          <div style={{ marginTop: 10 }}>
             <input
               className="input"
-              placeholder="Android LAN IP for scrcpy --tcpip (e.g. 192.168.0.101:5555)"
+              placeholder="Android LAN IP:Port for wireless ADB (e.g. 192.168.0.101:5555)"
               value={wifiHost}
               onChange={(e) => setWifiHost(e.target.value)}
             />
           </div>
         )}
 
-        <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "center", flexWrap: "wrap" }}>
-          {engine === "embedded" ? (
-            <>
-              {!mirrorRunning ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!connected}
-                  onClick={() =>
-                    onStartRemoteMirror({
-                      maxSize,
-                      maxFps,
-                      bitRateBps: bitRateMbps * 1_000_000,
-                      forwardAudio,
-                      streamMode: isUsingWebRtc ? "webrtc" : "auto",
-                    })
-                  }
-                >
-                  <Play size={14} /> Start Embedded Mirror
-                </button>
-              ) : (
-                <button type="button" className="btn btn-danger" onClick={onStopRemoteMirror}>
-                  <Square size={14} /> Stop Mirror
-                </button>
-              )}
-              {mirrorRunning && (
-                <>
-                  <button type="button" className="btn" onClick={toggleStageFullscreen}>
-                    {isStageFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                    {isStageFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-                  </button>
-                  <button type="button" className="btn" onClick={onRequestKeyframe}>
-                    <RefreshCw size={14} /> Resync Frame
-                  </button>
-                </>
-              )}
-              <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--text-muted)" }}>
-                {!connected
-                  ? "Connect & authenticate on Home first"
-                  : mirrorRunning
-                    ? `Streaming via ${streamMode || transportMode}`
-                    : "For remote cross-network WebRTC or fallback View"}
-              </span>
-            </>
-          ) : (
-            <>
-              {!scrcpyStatus?.running ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={
-                    !scrcpyStatus?.scrcpyAvailable ||
-                    (engine === "local_usb" && !readyAdb)
-                  }
-                  onClick={startPrimaryNativeMirror}
-                >
-                  <Play size={14} /> Start High-FPS Phone Mirror
-                </button>
-              ) : (
-                <button type="button" className="btn btn-danger" onClick={onStopScrcpy}>
-                  <Square size={14} /> Stop Mirror (PID {scrcpyStatus.pid})
-                </button>
-              )}
-              <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }}>
-                Engine: {scrcpyStatus?.scrcpyAvailable ? scrcpyStatus.scrcpyPath : "scrcpy not found"}
-              </span>
-            </>
-          )}
-        </div>
-      </div>
-
+        <div style={{ display: "flex", gap: 10, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
           {engine !== "embedded" ? (
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-            <span style={{ fontWeight: 600, fontSize: 14 }}>
-              Live Hardware Mirror Telemetry{" "}
-              {scrcpyStatus?.videoStreamActive
-                ? "· STREAMING"
-                : scrcpyStatus?.running
-                  ? "· CONNECTING"
-                  : ""}
-            </span>
-            <span
-              className={`pill ${
-                scrcpyStatus?.videoStreamActive
-                  ? "ok"
-                  : scrcpyStatus?.lastError && !scrcpyStatus?.running
-                    ? "danger"
-                    : "warn"
-              }`}
-              style={{ fontSize: 11 }}
-            >
-              {scrcpyStatus?.videoStreamActive
-                ? "Video Stream Active"
-                : scrcpyStatus?.running
-                  ? "Process Running (Awaiting Frames)"
-                  : scrcpyStatus?.sessionState === "error"
-                    ? "Exited with Error"
-                    : "Stopped"}
-            </span>
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: 6,
-              marginBottom: 10,
-            }}
-          >
-            <span className={`pill ${scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              ADB USB: {scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "Connected" : "Offline"}
-            </span>
-            <span className={`pill ${pairedCount > 0 ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              Device: {pairedCount > 0 ? `Paired (${pairedCount})` : "Unpaired"}
-            </span>
-            <span className={`pill ${connected ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              BridgeOS Auth: {connected ? `Authenticated (${transportMode})` : "Disconnected"}
-            </span>
-            <span className={`pill ${scrcpyStatus?.running ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              scrcpy Process: {scrcpyStatus?.running ? `PID ${scrcpyStatus.pid ?? "N/A"}` : "Stopped"}
-            </span>
-            <span className={`pill ${scrcpyStatus?.videoStreamActive ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              Video Stream: {scrcpyStatus?.videoStreamActive ? "Active" : scrcpyStatus?.running ? "Negotiating" : "Inactive"}
-            </span>
-            <span className={`pill ${scrcpyStatus?.inputActive ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              Remote Input: {scrcpyStatus?.inputActive ? "Active" : "Inactive"}
-            </span>
-          </div>
-
-          <div
-            className="mono"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
-              gap: 8,
-              fontSize: 11,
-              padding: "10px 12px",
-              borderRadius: 8,
-              background: "var(--bg-elevated)",
-              marginBottom: 12,
-              color: "var(--text-secondary)",
-            }}
-          >
-            <div>Resolution: <strong>{formatTelemetryMetric(scrcpyStatus?.resolution)}</strong></div>
-            <div>Live FPS: <strong>{formatTelemetryMetric(scrcpyStatus?.fps, "FPS")}</strong></div>
-            <div>Frames Skipped: <strong>{formatTelemetryMetric(scrcpyStatus?.framesSkipped)}</strong></div>
-            <div>Frames Streamed: <strong>{scrcpyStatus?.videoStreamActive ? scrcpyStatus.framesReceived : "N/A"}</strong></div>
-            <div>Mac CPU: <strong>{formatTelemetryMetric(scrcpyStatus?.cpuPercent, "%")}</strong></div>
-            <div>Mac RAM: <strong>{formatTelemetryMetric(scrcpyStatus?.memoryMb, "MB")}</strong></div>
-            <div>Decoder: <strong>{formatTelemetryMetric(scrcpyStatus?.decoderInfo)}</strong></div>
-          </div>
-
-          {scrcpyStatus?.stayAwakeWarning && (
-            <div style={{ color: "var(--amber)", fontSize: 12, marginBottom: 8 }}>
-              <strong>Notice:</strong> {scrcpyStatus.stayAwakeWarning}
-            </div>
-          )}
-
-          {scrcpyStatus?.inputMode && (
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-              <strong>Input Active:</strong> {scrcpyStatus.inputMode}. In UHID mode, click the phone display to type,
-              click, drag & scroll smoothly at kernel HID speed; press <strong>Left Cmd / Option</strong> on Mac to
-              release cursor back to macOS.
-            </div>
-          )}
-
-          {connected && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            !scrcpyActive ? (
               <button
                 type="button"
-                className="btn"
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "back" })}
+                className="btn btn-primary"
+                disabled={!scrcpyStatus?.scrcpyAvailable || (engine === "local_usb" && !readyAdb)}
+                onClick={startScrcpyEmbedded}
               >
-                <ArrowLeft size={14} /> Back
+                <Play size={14} /> Start Embedded Mirror
               </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "home" })}
-              >
-                <Home size={14} /> Home
+            ) : (
+              <button type="button" className="btn btn-danger" onClick={onStopScrcpy}>
+                <Square size={14} /> Stop Mirror (PID {scrcpyStatus?.pid ?? "N/A"})
               </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "recents" })}
-              >
-                <Layers size={14} /> Recents
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "notifications" })}
-              >
-                <Bell size={14} /> Notifications
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "power" })}
-              >
-                <Power size={14} /> Power
-              </button>
-            </div>
-          )}
-
-          {scrcpyStatus?.lastError && (
-            <div style={{ color: "var(--red)", fontSize: 12, marginBottom: 8 }}>
-              {scrcpyStatus.lastError}
-            </div>
-          )}
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              fontSize: 11,
-              background: "var(--bg-elevated)",
-              padding: 12,
-              borderRadius: 8,
-              maxHeight: 220,
-              overflowY: "auto",
-            }}
-          >
-            {scrcpyStatus?.lastLogs?.length
-              ? scrcpyStatus.lastLogs.join("\n")
-              : "Click Start High-FPS Phone Mirror to open hardware-decoded 60 FPS Metal mirroring docked alongside BridgeOS."}
-          </pre>
-        </div>
-      ) : (
-        <div className="card">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 8,
-              fontSize: 12,
-              flexWrap: "wrap",
-              gap: 8,
-            }}
-          >
-            <span style={{ fontWeight: 600 }}>
-              Embedded WebRTC / WebCodecs Display {encoderName ? `(${encoderName})` : ""}
-            </span>
-            <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              {isViewportFocused && mirrorRunning && (
-                <span className="pill ok" style={{ fontSize: 11 }}>
-                  <Keyboard size={12} /> Keyboard Capture Active · Esc = Back
-                </span>
-              )}
-              <span className={`pill ${accessibilityEnabled ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-                {accessibilityEnabled ? "Remote Control ✓" : "View-Only"}
-              </span>
-            </span>
-          </div>
-
-          <div
-            className="mono"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
-              gap: 6,
-              fontSize: 11,
-              padding: "8px 10px",
-              borderRadius: 8,
-              background: "var(--bg-elevated)",
-              marginBottom: 10,
-              color: "var(--text-secondary)",
-            }}
-          >
-            <div>Res: <strong>{activeW}×{activeH}</strong></div>
-            <div>Cap/Enc: <strong>{captureFps}/{encoderFps} FPS</strong></div>
-            <div>Recv/Dec/Ren: <strong>{receivedFps}/{decodedFps}/{renderedFps} FPS</strong></div>
-            <div>Latency: <strong>{activeLatency} ms</strong></div>
-            <div>Bitrate: <strong>{activeBitrateMbps} Mbps</strong></div>
-            <div>Drops/Queue: <strong>{droppedTotal} / {queueDepth}</strong></div>
-          </div>
-
-          {(mirrorStatusNote || decodedMetrics?.lastDiagnostic) && (
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 8 }}>
-              {mirrorStatusNote}
-              {decodedMetrics?.lastDiagnostic
-                ? ` · Decoder [${decodedMetrics.codec || "avc"}]: ${decodedMetrics.lastDiagnostic}${
-                    decodedMetrics.recoveryCount > 0 ? ` (recoveries: ${decodedMetrics.recoveryCount})` : ""
-                  }`
-                : ""}
-            </div>
-          )}
-
-          <div
-            ref={stageRef}
-            tabIndex={0}
-            onFocus={() => setIsViewportFocused(true)}
-            onBlur={() => setIsViewportFocused(false)}
-            onKeyDown={handleStageKeyDown}
-            style={{
-              background: "#090b10",
-              borderRadius: 12,
-              padding: isStageFullscreen ? 16 : 12,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 10,
-              outline: "none",
-              overscrollBehavior: "contain",
-            }}
-          >
-            <div
-              ref={viewportBoxRef}
-              style={{
-                width: "100%",
-                height: isStageFullscreen ? "82vh" : "min(58vh, 580px)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <div
-                style={{
-                  width: fitted.width,
-                  height: fitted.height,
-                  position: "relative",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  borderRadius: 12,
-                  overflow: "hidden",
-                  boxShadow: "0 12px 36px rgba(0,0,0,0.45)",
-                  border: isViewportFocused
-                    ? "2px solid var(--accent)"
-                    : "1px solid rgba(255,255,255,0.14)",
-                  background: "#000",
-                }}
-              >
-                {isUsingWebRtc ? (
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    playsInline
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      objectFit: "fill",
-                      cursor: accessibilityEnabled ? "crosshair" : "default",
-                      display: remoteStream ? "block" : "none",
-                    }}
-                    onMouseDown={(e) => {
-                      stageRef.current?.focus();
-                      pointerDownRef.current = true;
-                      sendPointer("down", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseMove={(e) => {
-                      if (!pointerDownRef.current) return;
-                      const now = performance.now();
-                      if (now - lastMoveSentRef.current < 40) return;
-                      lastMoveSentRef.current = now;
-                      sendPointer("move", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseUp={(e) => {
-                      if (!pointerDownRef.current) return;
-                      pointerDownRef.current = false;
-                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseLeave={(e) => {
-                      if (!pointerDownRef.current) return;
-                      pointerDownRef.current = false;
-                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onWheel={handleWheel}
-                  />
-                ) : (
-                  <canvas
-                    ref={handleCanvasRef}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      cursor: accessibilityEnabled ? "crosshair" : "default",
-                      display: mirrorRunning || hasH264Frame ? "block" : "none",
-                    }}
-                    onMouseDown={(e) => {
-                      stageRef.current?.focus();
-                      pointerDownRef.current = true;
-                      sendPointer("down", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseMove={(e) => {
-                      if (!pointerDownRef.current) return;
-                      const now = performance.now();
-                      if (now - lastMoveSentRef.current < 40) return;
-                      lastMoveSentRef.current = now;
-                      sendPointer("move", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseUp={(e) => {
-                      if (!pointerDownRef.current) return;
-                      pointerDownRef.current = false;
-                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onMouseLeave={(e) => {
-                      if (!pointerDownRef.current) return;
-                      pointerDownRef.current = false;
-                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                    }}
-                    onWheel={handleWheel}
-                  />
-                )}
-
-                {!remoteStream && !(mirrorRunning && hasH264Frame) && (
-                  <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center", lineHeight: 1.5 }}>
-                    {mirrorRunning
-                      ? "Hardware MediaProjection active — decoding first self-contained H.264 keyframe..."
-                      : "Click Start Embedded Mirror above for remote WebRTC or in-app MediaProjection viewing."}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-              <button
-                type="button"
-                className="btn"
-                disabled={!connected}
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "back" })}
-              >
-                <ArrowLeft size={14} /> Back
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!connected}
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "home" })}
-              >
-                <Home size={14} /> Home
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!connected}
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "recents" })}
-              >
-                <Layers size={14} /> Recents
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!connected}
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "notifications" })}
-              >
-                <Bell size={14} /> Shade
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!connected}
-                onClick={() => onSendRemoteInput({ kind: "nav", button: "power" })}
-              >
-                <Power size={14} /> Power
-              </button>
-              {isStageFullscreen && (
-                <button type="button" className="btn btn-danger" onClick={toggleStageFullscreen}>
-                  <Minimize2 size={14} /> Exit Fullscreen
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center" }}>
-            <input
-              className="input"
-              placeholder="Click phone screen above to type live from Mac keyboard, or type/paste text here..."
-              value={keyDraft}
-              onChange={(e) => setKeyDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && keyDraft && connected) {
-                  e.preventDefault();
-                  onSendRemoteInput({
-                    kind: "key",
-                    action: "press",
-                    keyCode: 0,
-                    text: keyDraft,
-                    metaState: 0,
-                  });
-                  setKeyDraft("");
-                }
-              }}
-            />
+            )
+          ) : !mirrorRunning ? (
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!connected || !keyDraft}
-              onClick={() => {
-                onSendRemoteInput({
-                  kind: "key",
-                  action: "press",
-                  keyCode: 0,
-                  text: keyDraft,
-                  metaState: 0,
-                });
-                setKeyDraft("");
+              disabled={!connected}
+              onClick={() =>
+                onStartRemoteMirror({
+                  maxSize,
+                  maxFps,
+                  bitRateBps: bitRateMbps * 1_000_000,
+                  forwardAudio,
+                  streamMode: isUsingWebRtc ? "webrtc" : "auto",
+                })
+              }
+            >
+              <Play size={14} /> Start Remote Mirror
+            </button>
+          ) : (
+            <button type="button" className="btn btn-danger" onClick={onStopRemoteMirror}>
+              <Square size={14} /> Stop Mirror
+            </button>
+          )}
+
+          {activeStreamRunning && (
+            <>
+              <button type="button" className="btn" onClick={toggleStageFullscreen}>
+                {isStageFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                {isStageFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (scrcpyActive) {
+                    desktopApi.requestScrcpyKeyframe().catch(() => {});
+                  } else {
+                    onRequestKeyframe();
+                  }
+                }}
+              >
+                <RefreshCw size={14} /> Resync Frame
+              </button>
+            </>
+          )}
+
+          <span
+            className={`pill ${
+              hasPresentedFrame
+                ? "ok"
+                : activeStreamRunning
+                  ? "warn"
+                  : scrcpyStatus?.lastError
+                    ? "danger"
+                    : "warn"
+            }`}
+            style={{ marginLeft: "auto", fontSize: 11 }}
+          >
+            {hasPresentedFrame
+              ? `Mirror Live · ${activeW}×${activeH} @ ${formatTelemetryMetric(renderedFps, "FPS")}`
+              : activeStreamRunning
+                ? "Connecting & Decoding First Frame…"
+                : scrcpyStatus?.lastError
+                  ? "Stopped with Error"
+                  : "Not Mirroring"}
+          </span>
+        </div>
+      </div>
+
+      {/* EMBEDDED LIVE PHONE DISPLAY STAGE */}
+      <div className="card">
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 8,
+            flexWrap: "wrap",
+            gap: 8,
+            fontSize: 12,
+          }}
+        >
+          <span style={{ fontWeight: 600 }}>
+            Live Phone Display{" "}
+            {usingScrcpyTransport
+              ? "(scrcpy-server 5.2 → VideoToolbox Embedded)"
+              : encoderName
+                ? `(${encoderName})`
+                : "(WebRTC / MediaProjection)"}
+          </span>
+          <span style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {hasPresentedFrame && (
+              <span className="pill ok" style={{ fontSize: 11 }}>
+                Src {formatTelemetryMetric(sourceFps, "FPS")} · Render {formatTelemetryMetric(renderedFps, "FPS")} · {bitrateMbpsStr ?? "0.0"} Mbps
+              </span>
+            )}
+            {isViewportFocused && activeStreamRunning && (
+              <span className="pill ok" style={{ fontSize: 11 }}>
+                <Keyboard size={12} /> Keyboard Active
+              </span>
+            )}
+            <span className={`pill ${canSendInput ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              {scrcpyActive && scrcpyStatus?.inputActive
+                ? "UHID Touch & Keyboard ✓"
+                : canSendInput
+                  ? "Accessibility Control ✓"
+                  : "Input Inactive"}
+            </span>
+          </span>
+        </div>
+
+        <div
+          ref={stageRef}
+          tabIndex={0}
+          onFocus={() => setIsViewportFocused(true)}
+          onBlur={() => setIsViewportFocused(false)}
+          onKeyDown={handleStageKeyDown}
+          style={{
+            background: "#090b10",
+            borderRadius: 12,
+            padding: isStageFullscreen ? 16 : 12,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 10,
+            outline: "none",
+            overscrollBehavior: "contain",
+          }}
+        >
+          <div
+            ref={viewportBoxRef}
+            style={{
+              width: "100%",
+              height: isStageFullscreen ? "82vh" : "min(54vh, 520px)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <div
+              style={{
+                width: fitted.width,
+                height: fitted.height,
+                position: "relative",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                borderRadius: 12,
+                overflow: "hidden",
+                boxShadow: "0 12px 36px rgba(0,0,0,0.45)",
+                border: isViewportFocused
+                  ? "2px solid var(--accent)"
+                  : "1px solid rgba(255,255,255,0.14)",
+                background: "#000",
               }}
             >
-              Send Text
+              {isUsingWebRtc ? (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "fill",
+                    cursor: canSendInput ? "crosshair" : "default",
+                    display: remoteStream ? "block" : "none",
+                  }}
+                  onMouseDown={(e) => {
+                    stageRef.current?.focus();
+                    pointerDownRef.current = true;
+                    sendPointer("down", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseMove={(e) => {
+                    if (!pointerDownRef.current) return;
+                    const now = performance.now();
+                    if (now - lastMoveSentRef.current < 16) return;
+                    lastMoveSentRef.current = now;
+                    sendPointer("move", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseUp={(e) => {
+                    if (!pointerDownRef.current) return;
+                    pointerDownRef.current = false;
+                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseLeave={(e) => {
+                    if (!pointerDownRef.current) return;
+                    pointerDownRef.current = false;
+                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onWheel={handleWheel}
+                />
+              ) : (
+                <canvas
+                  ref={handleCanvasRef}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    cursor: canSendInput ? "crosshair" : "default",
+                    display: hasPresentedFrame ? "block" : "none",
+                  }}
+                  onMouseDown={(e) => {
+                    stageRef.current?.focus();
+                    pointerDownRef.current = true;
+                    sendPointer("down", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseMove={(e) => {
+                    if (!pointerDownRef.current) return;
+                    const now = performance.now();
+                    if (now - lastMoveSentRef.current < 16) return;
+                    lastMoveSentRef.current = now;
+                    sendPointer("move", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseUp={(e) => {
+                    if (!pointerDownRef.current) return;
+                    pointerDownRef.current = false;
+                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onMouseLeave={(e) => {
+                    if (!pointerDownRef.current) return;
+                    pointerDownRef.current = false;
+                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onWheel={handleWheel}
+                />
+              )}
+
+              {!hasPresentedFrame && (
+                <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center", lineHeight: 1.55 }}>
+                  {activeStreamRunning
+                    ? "Stream started — waiting for H.264 SPS/PPS & first presented VideoFrame..."
+                    : readyAdb
+                      ? `Ready to mirror ${readyAdb.model ?? readyAdb.serial} directly inside BridgeOS. Click Start Embedded Mirror above.`
+                      : "Connect your Android phone via USB ADB (or pair on Home for WebRTC) and click Start Embedded Mirror."}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("back")}>
+              <ArrowLeft size={14} /> Back
             </button>
+            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("home")}>
+              <Home size={14} /> Home
+            </button>
+            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("recents")}>
+              <Layers size={14} /> Recents
+            </button>
+            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("notifications")}>
+              <Bell size={14} /> Shade
+            </button>
+            <button type="button" className="btn" disabled={!canSendInput} onClick={() => sendNav("power")}>
+              <Power size={14} /> Power
+            </button>
+            {isStageFullscreen && (
+              <button type="button" className="btn btn-danger" onClick={toggleStageFullscreen}>
+                <Minimize2 size={14} /> Exit Fullscreen
+              </button>
+            )}
           </div>
         </div>
-      )}
+
+        <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center" }}>
+          <input
+            className="input"
+            placeholder="Click phone screen above to tap/drag/scroll/type directly, or paste text here..."
+            value={keyDraft}
+            onChange={(e) => setKeyDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && keyDraft && canSendInput) {
+                e.preventDefault();
+                sendTextDraft(keyDraft);
+                setKeyDraft("");
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!canSendInput || !keyDraft}
+            onClick={() => {
+              sendTextDraft(keyDraft);
+              setKeyDraft("");
+            }}
+          >
+            Send Text
+          </button>
+        </div>
+      </div>
+
+      {/* TRUTHFUL PIPELINE STATE & TELEMETRY */}
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <span style={{ fontWeight: 600, fontSize: 13 }}>Pipeline Health & Telemetry</span>
+          <button
+            type="button"
+            className="btn"
+            style={{ fontSize: 11, padding: "4px 10px" }}
+            onClick={() => setShowLogs((v) => !v)}
+          >
+            {showLogs ? "Hide Logs" : "Show Logs"}
+          </button>
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+          <span className={`pill ${scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Device: {scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "Connected" : "Offline"}
+          </span>
+          <span className={`pill ${pairedCount > 0 ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Paired: {pairedCount > 0 ? `Yes (${pairedCount})` : "No"}
+          </span>
+          <span className={`pill ${scrcpyActive ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            scrcpy Process: {scrcpyActive ? `PID ${scrcpyStatus?.pid ?? "N/A"}` : "Stopped"}
+          </span>
+          <span className={`pill ${receivedFramesCount > 0 ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Received: {receivedFramesCount} pkts
+          </span>
+          <span className={`pill ${decodedFramesCount > 0 ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Decoded: {decodedFramesCount} frames
+          </span>
+          <span className={`pill ${hasPresentedFrame ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Presented: {renderedFramesCount} frames
+          </span>
+          <span className={`pill ${canSendInput ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+            Remote Input: {canSendInput ? "Available" : "Inactive"}
+          </span>
+        </div>
+
+        <div
+          className="mono"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+            gap: 8,
+            fontSize: 11,
+            padding: "8px 10px",
+            borderRadius: 8,
+            background: "var(--bg-elevated)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <div>Resolution: <strong>{hasPresentedFrame || scrcpyStatus?.resolution ? `${activeW}×${activeH}` : "N/A"}</strong></div>
+          <div>Source / Enc: <strong>{formatTelemetryMetric(sourceFps, "FPS")}</strong></div>
+          <div>Dec / Render: <strong>{decodedMetrics ? `${decodedFps ?? 0}/${renderedFps ?? 0} FPS` : "N/A"}</strong></div>
+          <div>Bitrate: <strong>{bitrateMbpsStr ? `${bitrateMbpsStr} Mbps` : "N/A"}</strong></div>
+          <div>Skipped / Drop: <strong>{(scrcpyStatus?.framesSkipped ?? 0) + (decodedMetrics?.framesDropped ?? 0)}</strong></div>
+          <div>Queue / Decode: <strong>{decodedMetrics ? `${decodedMetrics.queueDepth} / ${decodedMetrics.decodeTimeMs} ms` : "N/A"}</strong></div>
+          <div>Mac CPU / RAM: <strong>{scrcpyStatus?.cpuPercent != null ? `${scrcpyStatus.cpuPercent}% · ${formatTelemetryMetric(scrcpyStatus.memoryMb, "MB")}` : "N/A"}</strong></div>
+          <div>Codec: <strong>{formatTelemetryMetric(decodedMetrics?.codec || scrcpyStatus?.decoderInfo)}</strong></div>
+        </div>
+
+        {scrcpyStatus?.stayAwakeWarning && (
+          <div style={{ color: "var(--amber)", fontSize: 12, marginTop: 8 }}>
+            <strong>Notice:</strong> {scrcpyStatus.stayAwakeWarning}
+          </div>
+        )}
+        {(scrcpyStatus?.lastError || mirrorStatusNote || decodedMetrics?.lastDiagnostic) && (
+          <div style={{ fontSize: 11, color: scrcpyStatus?.lastError ? "var(--red)" : "var(--text-muted)", marginTop: 8 }}>
+            {scrcpyStatus?.lastError || mirrorStatusNote || decodedMetrics?.lastDiagnostic}
+          </div>
+        )}
+        {showLogs && (
+          <pre
+            className="mono"
+            style={{
+              margin: "10px 0 0 0",
+              fontSize: 11,
+              background: "var(--bg-elevated)",
+              padding: 10,
+              borderRadius: 8,
+              maxHeight: 180,
+              overflowY: "auto",
+            }}
+          >
+            {scrcpyStatus?.lastLogs?.length ? scrcpyStatus.lastLogs.join("\n") : "No session logs yet."}
+          </pre>
+        )}
+      </div>
     </div>
   );
 }

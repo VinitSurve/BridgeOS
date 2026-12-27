@@ -8,7 +8,7 @@ use crypto_store::{AuditLogEntry, DeviceIdentity, IdentityManager, PairedDeviceR
 use p256::ecdh::EphemeralSecret;
 use p256::pkcs8::EncodePublicKey;
 use rand::rngs::OsRng;
-use scrcpy_mgr::{ScrcpyManager, ScrcpyStartOptions, ScrcpyStatus};
+use scrcpy_mgr::{ScrcpyInputEvent, ScrcpyManager, ScrcpyStartOptions, ScrcpyStatus};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -394,6 +394,19 @@ async fn get_scrcpy_status(state: State<'_, AppState>) -> Result<ScrcpyStatus, S
 }
 
 #[tauri::command]
+async fn send_scrcpy_input(
+    state: State<'_, AppState>,
+    event: ScrcpyInputEvent,
+) -> Result<(), String> {
+    state.scrcpy_mgr.send_input(event).await
+}
+
+#[tauri::command]
+async fn request_scrcpy_keyframe(state: State<'_, AppState>) -> Result<(), String> {
+    state.scrcpy_mgr.replay_latest_keyframe_or_reset().await
+}
+
+#[tauri::command]
 fn read_local_clipboard() -> Result<String, String> {
     files::read_clipboard_text()
 }
@@ -490,9 +503,10 @@ pub fn run() {
             transport_mgr.start_local_video_server();
             transport_mgr.start_lan_discovery_listener(app.handle().clone());
 
+            let scrcpy_mgr = Arc::new(ScrcpyManager::new(transport_mgr.video_tx_handle()));
             app.manage(AppState {
                 identity_mgr: Arc::new(Mutex::new(identity_mgr)),
-                scrcpy_mgr: Arc::new(ScrcpyManager::new()),
+                scrcpy_mgr,
                 transport_mgr,
             });
             Ok(())
@@ -519,6 +533,8 @@ pub fn run() {
             start_scrcpy_mirror,
             stop_scrcpy_mirror,
             get_scrcpy_status,
+            send_scrcpy_input,
+            request_scrcpy_keyframe,
             read_local_clipboard,
             write_local_clipboard,
             compute_file_sha256,

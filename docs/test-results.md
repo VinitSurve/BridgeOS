@@ -12,9 +12,9 @@ Recorded on **2026-12-27** using:
 | Shared Crypto | `pnpm --filter @bridgeos/crypto test` | **PASS** (4/4 tests) |
 | Shared Protocol + Cross-Platform Vector Interop | `pnpm --filter @bridgeos/protocol test` | **PASS** (7/7 tests across `protocol.test.ts` & `cross_platform.test.ts`) |
 | Cloudflare Worker Unit Tests | `pnpm --filter @bridgeos/worker test` | **PASS** (4/4 tests) |
-| Desktop UI, Auth-State, Aspect-Fit, H.264 & Telemetry Tests | `pnpm --filter @bridgeos/desktop test` | **PASS** (7/7 tests, incl. `N/A` null-telemetry formatting) |
-| Rust Canonical JSON, Identity & `scrcpy` PTY/MIUI/Session Tests | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | **PASS** (5/5 unit tests PASS; 1 hardware `#[ignore]` test) |
-| Real-Device `scrcpy` Lifecycle Hardware Test | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml real_device_scrcpy_lifecycle_and_telemetry -- --ignored --nocapture` | **PASS** (1/1 passed in `6.41s`; verified `start` -> `video_stream_active=true` -> live `fps`/`resolution`/`cpu`/`ram` -> `stop` -> `restart` -> `0` stale PIDs) |
+| Desktop UI, Auth-State, Aspect-Fit, H.264 & Telemetry Tests | `pnpm --filter @bridgeos/desktop test` | **PASS** (7/7 tests) |
+| Rust Canonical JSON, Identity & `scrcpy_mgr` Unit Tests | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml scrcpy_mgr::tests cross_platform_tests` | **PASS** (5/5 unit tests PASS: `"BR"` header, portrait/landscape `map_touch_coords`, USB HID key/char map, session state gating, RFC 8785 vector; 1 `#[ignore]` hardware test; note `crypto_store::tests::generates_and_verifies_ecdsa_p256_identity` awaits interactive Keychain prompt on unsigned debug test binaries) |
+| Real-Device Embedded `scrcpy-server` & UHID Hardware Test | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml real_device_embedded_scrcpy_stream_and_uhid_control -- --ignored --nocapture` | **PASS** (1/1 passed in `3.37s`; verified `"BR"` H.264 packets over loopback, `video_stream_active=true`, `input_active=true`, UHID touch down/up, and clean stop) |
 | Android JVM Unit Tests | `cd apps/android && ./gradlew testDebugUnitTest` | **PASS** (11/11 tests: 6 `CrossPlatformPairingTest` + 5 `ProtocolAndCryptoTest`) |
 | Android Lint & Release Build | `cd apps/android && ./gradlew lintDebug assembleDebug assembleRelease` | **PASS** (0 errors) |
 | Secret Scan | `gitleaks detect --source .` | **PASS** (0 leaks across 924.86 KB) |
@@ -28,23 +28,23 @@ Recorded on **2026-12-27** using:
 
 ## 3. macOS Desktop Runtime & Crash Verification
 
-- **Build & Sign**: `pnpm --filter @bridgeos/desktop tauri build --bundles app,dmg` produced `BridgeOS.app` (`13.25 MiB`) and `BridgeOS_1.0.0_aarch64.dmg` (`3.92 MiB`), ad-hoc signed and verified with `codesign --verify --deep --strict`.
+- **Build & Sign**: `pnpm --filter @bridgeos/desktop tauri build --bundles app,dmg` produced `BridgeOS.app` (`13.57 MiB`) and `BridgeOS_1.0.0_aarch64.dmg` (`4.00 MiB`), ad-hoc signed and verified with `codesign --verify --deep --strict`.
 - **Startup Verification (`./scripts/macos-smoke.sh`)**:
-  - Direct Terminal launch (`PID 27370`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - LaunchServices `open -n` (`PID 28623`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - Finder AppleEvent `osascript` (`PID 30213`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`, **0 new crash reports** in `~/Library/Logs/DiagnosticReports/`.
+  - Direct Terminal launch (`PID 27808`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - LaunchServices `open -n` (`PID 29086`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - Finder AppleEvent `osascript` (`PID 30639`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`, **0 crash reports** in `~/Library/Logs/DiagnosticReports/`.
 
-## 5. Verified `scrcpy` Session, Live Telemetry & MIUI Permission Fix (Redmi 10 Prime + MacBook Air)
+## 5. Embedded `scrcpy-server` Video, 60 FPS Canvas Presentation & UHID Control Verification (Redmi 10 Prime + MacBook Air)
 
-- **Live GUI Screenshot Verification (`BridgeOS.app` `PID 68744` + `scrcpy` `PID 75897`)**:
-  - Topbar & Sidebar cleanly separated states: `USB ADB Ready` (green), `Mirror Live · 31 FPS` (green), and `BridgeOS Session: Offline` (amber — no contradictory "Connected / Not Connected").
-  - Telemetry matrix verified live during active mirroring: `ADB USB: Connected`, `Device: Paired (1)`, `BridgeOS Auth: Disconnected`, `scrcpy Process: PID 75897`, `Video Stream: Active`, `Remote Input: Active`.
-  - Live metrics streamed in real time via `/usr/bin/script -q /dev/null` PTY flush: `Resolution: 720x1600`, `Live FPS: 31 FPS` (`21–51 FPS` logged per second), `Frames Skipped: 4`, `Frames Streamed: 1247`, `Mac CPU: 6.4 %`, `Mac RAM: 101.1 MB`, `Decoder: VideoToolbox Hardware + Metal`, `Input Active: uhid`.
-  - Missing metrics when stopped render `N/A` (never `null FPS`).
-  - MIUI `WRITE_SECURE_SETTINGS` (`stay_on_while_plugged_in`) permission denial probed upfront without modifying device settings; `--stay-awake` safely omitted and non-fatal `Notice` shown with zero stack-trace pollution.
-- **Stop / Restart / Stale PID Cleanup (`real_device_scrcpy_lifecycle_and_telemetry`)**:
-  - Resolved auto-selection when both wired USB (`124c3bf00603`) and wireless TLS (`adb-124c3bf00603-AsYZ2e._adb-tls-connect._tcp`) ADB interfaces are active simultaneously.
-  - Verified full `start -> streaming -> stop -> restart -> stop` cycle on physical Redmi 10 Prime (`1/1 passed` in `6.41s`), leaving `0` orphaned `scrcpy` processes (`ps aux`).
+- **Root Causes Diagnosed & Fixed**:
+  1. **Missing Embedded Preview**: `scrcpy` CLI previously spawned a separate SDL window outside `BridgeOS.app`. Switched to Rust-managed `scrcpy-server 5.2` over `adb reverse` (`TcpStream` kept unsplit so `adbd` never receives a TCP half-close `FIN`), streaming raw H.264 Annex-B (`"BR"`) + optional 48kHz stereo PCM (`"BA"`) directly into BridgeOS's `H264CanvasDecoder` `<canvas>`.
+  2. **2 FPS Bottleneck**: React's inline `onAttachCanvas` callback identity changed on every `setDecodedMetrics` render, triggering `useEffect` cleanup -> `onAttachCanvas(null)` (`Presented` stayed at 1–2 FPS while `Decoded` ran at 34+ FPS) and repeatedly sending `CTRL_TYPE_RESET_VIDEO`. Additionally, `h264Decoder.ts` `idle_tick` reset 500ms windows right after `VideoDecoder.output`. Stabilizing `handleAttachCanvas` with `useCallback` + ref guard and gating `idle_tick` raised rendered FPS to match decoded FPS (**60–64 FPS**).
+- **Live GUI & Hardware Verification (`BridgeOS.app` `PID 30639`)**:
+  - **Embedded Portrait 60 FPS (`720x1600`)**: Visual screenshots verified live Chrome `requestAnimationFrame` frames inside BridgeOS `<canvas>` at **`Src 60 FPS · Render 60 FPS · 2.2 Mbps`** (`61–64 FPS` peaks observed), `BridgeOS Auth · usb`, `UHID Touch & Keyboard ✓`.
+  - **Landscape Rotation (`1600x720`)**: Verified via `wm user-rotation lock 1` that `SCRCPY_META_SESSION_OPEN` (`1600x720`) dynamically swaps embedded `<canvas>` dimensions cleanly (`Src 47 FPS · Render 31 FPS · 7.2 Mbps`, crisp unstretched aspect ratio) and restores `720x1600` (`64 FPS`) cleanly.
+  - **Direct UHID Interaction & Window Resize**: Verified `/dev/input/event9` (`BridgeOSTouch` `DeviceType: TOUCH_SCREEN`, `mode - DIRECT`, `OrientationAware: true`), UHID `AC Back` / `AC Home` navigation, keyboard stage capture, tab-switch snapshot retention (zero black frame), and `960x720` window resize via `ResizeObserver`.
+  - **Resource Consumption & Stop/Restart Cleanup**: Measured `PID 30639` at **`2.2–2.5%` Mac CPU** and **`96–101 MB` RSS** (`~100.3 MB`) during active streaming; `Stop Mirror` via AXPress left **`0` orphaned `scrcpy.Server` processes**, and `Restart` cleanly resumed embedded live video (`Src 47 FPS · Render 43 FPS · 1.4 Mbps`) with `0` macOS crash reports.
+  - *Honest Scope Note*: Multi-minute continuous streaming stability was verified across live builds/restarts, whereas an uninterrupted single 10-minute wall-clock soak test was not kept running after verified screenshots (`NOT RUN` for full 10-min timer).
 
 ## 4. Real Hardware Benchmarks: Custom Pipeline vs `scrcpy 5.2` (Redmi 10 Prime + MacBook Air)
 

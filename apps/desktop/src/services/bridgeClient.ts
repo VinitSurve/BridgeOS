@@ -61,6 +61,7 @@ export interface ScrcpyStatus {
   pid?: number | null;
   mode?: string | null;
   fps?: number | null;
+  throughputKbps?: number | null;
   framesSkipped?: number | null;
   resolution?: string | null;
   inputMode?: string | null;
@@ -72,6 +73,21 @@ export interface ScrcpyStatus {
   lastLogs: string[];
   lastError?: string | null;
 }
+
+export type ScrcpyInputEvent =
+  | { kind: "touch"; action: "down" | "move" | "up"; normX: number; normY: number }
+  | { kind: "wheel"; deltaY: number }
+  | {
+      kind: "key";
+      code: string;
+      key: string;
+      shift?: boolean;
+      ctrl?: boolean;
+      alt?: boolean;
+      meta?: boolean;
+    }
+  | { kind: "text"; text: string }
+  | { kind: "nav"; button: "home" | "back" | "recents" | "notifications" | "power" };
 
 export function formatTelemetryMetric(
   value: number | string | null | undefined,
@@ -490,6 +506,8 @@ export const desktopApi = {
   }) => tauriInvoke<ScrcpyStatus>("start_scrcpy_mirror", { options }),
   stopScrcpyMirror: () => tauriInvoke<ScrcpyStatus>("stop_scrcpy_mirror"),
   getScrcpyStatus: () => tauriInvoke<ScrcpyStatus>("get_scrcpy_status"),
+  sendScrcpyInput: (event: ScrcpyInputEvent) => tauriInvoke<void>("send_scrcpy_input", { event }),
+  requestScrcpyKeyframe: () => tauriInvoke<void>("request_scrcpy_keyframe"),
   readLocalClipboard: () => tauriInvoke<string>("read_local_clipboard"),
   writeLocalClipboard: (text: string) => tauriInvoke<void>("write_local_clipboard", { text }),
   computeFileSha256: (path: string) => tauriInvoke<[string, number]>("compute_file_sha256", { path }),
@@ -519,6 +537,41 @@ export const desktopApi = {
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let audioCtx: AudioContext | null = null;
+    let nextAudioTime = 0;
+
+    const playPcmChunk = (bytes: Uint8Array) => {
+      if (bytes.byteLength <= 16) return;
+      const pcmBytes = bytes.subarray(16);
+      const samplesTotal = Math.floor(pcmBytes.byteLength / 2);
+      const frames = Math.floor(samplesTotal / 2);
+      if (frames <= 0) return;
+      if (!audioCtx && typeof AudioContext !== "undefined") {
+        audioCtx = new AudioContext({ sampleRate: 48000 });
+        nextAudioTime = audioCtx.currentTime + 0.02;
+      }
+      if (!audioCtx) return;
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+      const buf = audioCtx.createBuffer(2, frames, 48000);
+      const ch0 = buf.getChannelData(0);
+      const ch1 = buf.getChannelData(1);
+      for (let i = 0; i < frames; i++) {
+        ch0[i] = view.getInt16(i * 4, true) / 32768;
+        ch1[i] = view.getInt16(i * 4 + 2, true) / 32768;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextAudioTime < now || nextAudioTime > now + 0.16) {
+        nextAudioTime = now + 0.02;
+      }
+      src.start(nextAudioTime);
+      nextAudioTime += buf.duration;
+    };
 
     const connectLoop = async () => {
       if (closed) return;
@@ -529,7 +582,12 @@ export const desktopApi = {
         ws.binaryType = "arraybuffer";
         ws.onmessage = (ev) => {
           if (ev.data instanceof ArrayBuffer) {
-            onPacket(new Uint8Array(ev.data));
+            const bytes = new Uint8Array(ev.data);
+            if (bytes[0] === 0x42 && bytes[1] === 0x41 && bytes[2] === 0x01) {
+              playPcmChunk(bytes);
+            } else {
+              onPacket(bytes);
+            }
           }
         };
         ws.onclose = () => {
@@ -556,6 +614,7 @@ export const desktopApi = {
       closed = true;
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       ws?.close();
+      audioCtx?.close().catch(() => {});
     };
   },
 };

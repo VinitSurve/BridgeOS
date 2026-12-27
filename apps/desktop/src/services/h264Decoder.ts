@@ -15,8 +15,11 @@ export interface H264DecoderMetrics {
   fps: number;
   renderedFps: number;
   bitrateBps: number;
+  framesReceived: number;
   framesDecoded: number;
+  framesRendered: number;
   framesDropped: number;
+  hasFirstFrame: boolean;
   queueDepth: number;
   decodeTimeMs: number;
   codec: string;
@@ -144,6 +147,7 @@ export function toAvccSample(nals: Uint8Array[]): Uint8Array {
 export class H264CanvasDecoder {
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
+  private snapshotCanvas: HTMLCanvasElement | null = null;
   private decoder: VideoDecoder | null = null;
   private sps: Uint8Array | null = null;
   private pps: Uint8Array | null = null;
@@ -157,13 +161,17 @@ export class H264CanvasDecoder {
   private recoveryCount = 0;
   private lastDiagnostic = "Idle";
 
+  private framesReceived = 0;
   private framesDecoded = 0;
+  private framesRendered = 0;
   private framesDropped = 0;
   private statReceived = 0;
   private statDecoded = 0;
   private statRendered = 0;
   private statBytes = 0;
   private statWindowStart = performance.now();
+  private lastMetricsEmitAt = 0;
+  private metricsTimer: ReturnType<typeof setInterval> | null = null;
 
   private onMetrics: (m: H264DecoderMetrics) => void;
   private onRequestKeyframe: () => void;
@@ -176,9 +184,32 @@ export class H264CanvasDecoder {
     this.onRequestKeyframe = opts.onRequestKeyframe;
   }
 
+  isAttachedCanvas(canvas: HTMLCanvasElement | null): boolean {
+    return this.canvas === canvas;
+  }
+
   attachCanvas(canvas: HTMLCanvasElement | null): void {
+    if (this.canvas === canvas) return;
+    if (canvas === null && this.canvas && this.canvas.width > 0 && this.canvas.height > 0 && typeof document !== "undefined") {
+      if (!this.snapshotCanvas) {
+        this.snapshotCanvas = document.createElement("canvas");
+      }
+      this.snapshotCanvas.width = this.canvas.width;
+      this.snapshotCanvas.height = this.canvas.height;
+      this.snapshotCanvas.getContext("2d", { alpha: false })?.drawImage(this.canvas, 0, 0);
+    }
     this.canvas = canvas;
     this.ctx = canvas ? canvas.getContext("2d", { alpha: false, desynchronized: true }) : null;
+    if (canvas && this.ctx && this.snapshotCanvas && this.framesRendered > 0) {
+      if (
+        canvas.width !== this.snapshotCanvas.width ||
+        canvas.height !== this.snapshotCanvas.height
+      ) {
+        canvas.width = this.snapshotCanvas.width;
+        canvas.height = this.snapshotCanvas.height;
+      }
+      this.ctx.drawImage(this.snapshotCanvas, 0, 0, canvas.width, canvas.height);
+    }
   }
 
   pushPacket(raw: Uint8Array): void {
@@ -219,6 +250,7 @@ export class H264CanvasDecoder {
     }
 
     if (sliceNals.length === 0) return;
+    this.framesReceived++;
     this.statReceived++;
 
     if (!this.decoder || this.decoder.state !== "configured") {
@@ -269,7 +301,12 @@ export class H264CanvasDecoder {
     } catch {
       // ignore
     }
+    if (this.metricsTimer !== null) {
+      clearInterval(this.metricsTimer);
+      this.metricsTimer = null;
+    }
     this.decoder = null;
+    this.snapshotCanvas = null;
     this.sps = null;
     this.pps = null;
     this.configuredSps = null;
@@ -278,14 +315,53 @@ export class H264CanvasDecoder {
     this.configuredW = 0;
     this.configuredH = 0;
     this.waitingForKey = true;
+    this.framesReceived = 0;
     this.framesDecoded = 0;
+    this.framesRendered = 0;
     this.framesDropped = 0;
     this.statReceived = 0;
     this.statDecoded = 0;
     this.statRendered = 0;
     this.statBytes = 0;
+    this.lastMetricsEmitAt = 0;
     this.recoveryCount = 0;
     this.lastDiagnostic = "Idle";
+  }
+
+  private emitMetricsSnapshot(mode: "window" | "first" | "idle_tick"): void {
+    const now = performance.now();
+    if (mode === "idle_tick") {
+      // Only decay FPS to 0 if no frame batch was emitted in the last 950ms
+      if (now - this.lastMetricsEmitAt < 950) return;
+    } else if (mode === "window") {
+      if (now - this.statWindowStart < 500) return;
+    }
+    const elapsed = Math.max(250, now - this.statWindowStart);
+    const sec = elapsed / 1000;
+    this.onMetrics({
+      width: this.configuredW,
+      height: this.configuredH,
+      receivedFps: Math.round(this.statReceived / sec),
+      fps: Math.round(this.statDecoded / sec),
+      renderedFps: Math.round(this.statRendered / sec),
+      bitrateBps: Math.round((this.statBytes * 8) / sec),
+      framesReceived: this.framesReceived,
+      framesDecoded: this.framesDecoded,
+      framesRendered: this.framesRendered,
+      framesDropped: this.framesDropped,
+      hasFirstFrame: this.framesRendered > 0,
+      queueDepth: this.decoder?.decodeQueueSize ?? 0,
+      decodeTimeMs: Math.round(elapsed / Math.max(1, this.statDecoded)),
+      codec: this.configuredCodec,
+      recoveryCount: this.recoveryCount,
+      lastDiagnostic: this.lastDiagnostic,
+    });
+    this.statReceived = 0;
+    this.statDecoded = 0;
+    this.statRendered = 0;
+    this.statBytes = 0;
+    this.statWindowStart = now;
+    this.lastMetricsEmitAt = now;
   }
 
   private resetAndRecover(): void {
@@ -308,12 +384,19 @@ export class H264CanvasDecoder {
   private configureDecoder(sps: Uint8Array, pps: Uint8Array, width: number, height: number): void {
     const { codec, description } = buildAvccDescription(sps, pps);
     try {
+      if (this.metricsTimer === null && typeof setInterval === "function") {
+        this.metricsTimer = setInterval(() => {
+          this.emitMetricsSnapshot("idle_tick");
+        }, 1000);
+      }
       if (!this.decoder || this.decoder.state === "closed") {
         this.decoder = new VideoDecoder({
           output: (frame: VideoFrame) => {
             try {
               this.framesDecoded++;
               this.statDecoded++;
+              this.configuredW = frame.displayWidth;
+              this.configuredH = frame.displayHeight;
               const c = this.canvas;
               if (c) {
                 if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) {
@@ -323,34 +406,26 @@ export class H264CanvasDecoder {
                 }
                 if (this.ctx) {
                   this.ctx.drawImage(frame, 0, 0, c.width, c.height);
+                  this.framesRendered++;
                   this.statRendered++;
                 }
+              } else if (typeof document !== "undefined") {
+                if (!this.snapshotCanvas) {
+                  this.snapshotCanvas = document.createElement("canvas");
+                }
+                if (
+                  this.snapshotCanvas.width !== frame.displayWidth ||
+                  this.snapshotCanvas.height !== frame.displayHeight
+                ) {
+                  this.snapshotCanvas.width = frame.displayWidth;
+                  this.snapshotCanvas.height = frame.displayHeight;
+                }
+                this.snapshotCanvas
+                  .getContext("2d", { alpha: false })
+                  ?.drawImage(frame, 0, 0, frame.displayWidth, frame.displayHeight);
               }
-              const now = performance.now();
-              const elapsed = now - this.statWindowStart;
-              if (elapsed >= 500) {
-                const sec = elapsed / 1000;
-                this.onMetrics({
-                  width: frame.displayWidth,
-                  height: frame.displayHeight,
-                  receivedFps: Math.round(this.statReceived / sec),
-                  fps: Math.round(this.statDecoded / sec),
-                  renderedFps: Math.round(this.statRendered / sec),
-                  bitrateBps: Math.round((this.statBytes * 8) / sec),
-                  framesDecoded: this.framesDecoded,
-                  framesDropped: this.framesDropped,
-                  queueDepth: this.decoder?.decodeQueueSize ?? 0,
-                  decodeTimeMs: Math.round(elapsed / Math.max(1, this.statDecoded)),
-                  codec: this.configuredCodec,
-                  recoveryCount: this.recoveryCount,
-                  lastDiagnostic: this.lastDiagnostic,
-                });
-                this.statReceived = 0;
-                this.statDecoded = 0;
-                this.statRendered = 0;
-                this.statBytes = 0;
-                this.statWindowStart = now;
-              }
+              const wasFirst = this.framesRendered === 1;
+              this.emitMetricsSnapshot(wasFirst ? "first" : "window");
             } finally {
               frame.close();
             }

@@ -36,6 +36,8 @@ interface SidebarProps {
   transportMode: TransportMode;
   authState: SessionAuthState;
   scrcpyStatus?: ScrcpyStatus | null;
+  mirrorPresentedFps?: number | null;
+  mirrorHasPresentedFrame?: boolean;
   adbConnected?: boolean;
   unreadNotifications: number;
   activeTransfers: number;
@@ -61,6 +63,8 @@ export function Sidebar({
   transportMode,
   authState,
   scrcpyStatus = null,
+  mirrorPresentedFps = null,
+  mirrorHasPresentedFrame = false,
   adbConnected = false,
   unreadNotifications,
   activeTransfers,
@@ -102,18 +106,18 @@ export function Sidebar({
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8 }}>
         {scrcpyStatus?.running && (
-          <div className={`pill ${scrcpyStatus.videoStreamActive ? "ok" : "warn"}`}>
+          <div className={`pill ${mirrorHasPresentedFrame ? "ok" : "warn"}`}>
             <span
               style={{
                 width: 7,
                 height: 7,
                 borderRadius: "50%",
-                background: scrcpyStatus.videoStreamActive ? "var(--green)" : "var(--amber)",
+                background: mirrorHasPresentedFrame ? "var(--green)" : "var(--amber)",
               }}
             />
             <span>
-              {scrcpyStatus.videoStreamActive
-                ? `Mirror Live · ${formatTelemetryMetric(scrcpyStatus.fps, "FPS")}`
+              {mirrorHasPresentedFrame
+                ? `Mirror Live · ${formatTelemetryMetric(mirrorPresentedFps ?? scrcpyStatus.fps, "FPS")}`
                 : "Mirror Connecting…"}
             </span>
           </div>
