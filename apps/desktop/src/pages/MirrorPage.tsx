@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Bell,
   Home,
+  Keyboard,
   Layers,
   Maximize2,
   Minimize2,
@@ -19,6 +20,16 @@ import type { RemoteInputEvent } from "@bridgeos/protocol";
 import type { AdbDeviceInfo, ScrcpyStatus } from "../services/bridgeClient";
 import type { H264DecoderMetrics } from "../services/h264Decoder";
 
+export interface AndroidMirrorPipelineStats {
+  captureFps: number;
+  encoderFps: number;
+  sentFps: number;
+  droppedFrames: number;
+  queueDepth: number;
+  gesturesCompleted: number;
+  gesturesCancelled: number;
+}
+
 interface MirrorPageProps {
   connected: boolean;
   transportMode: TransportMode;
@@ -27,6 +38,7 @@ interface MirrorPageProps {
   remoteStream: MediaStream | null;
   remoteDiagnostics: Partial<MirrorDiagnostics>;
   decodedMetrics: H264DecoderMetrics | null;
+  androidMirrorStats: AndroidMirrorPipelineStats | null;
   mirrorRunning: boolean;
   mirrorStatusNote: string;
   accessibilityEnabled: boolean;
@@ -56,6 +68,24 @@ interface MirrorPageProps {
   onSendRemoteInput: (event: RemoteInputEvent) => void;
 }
 
+export function fitAspectBox(
+  containerW: number,
+  containerH: number,
+  mediaW: number,
+  mediaH: number,
+): { width: number; height: number } {
+  const safeCW = Math.max(120, containerW);
+  const safeCH = Math.max(160, containerH);
+  const aspect = Math.max(0.25, Math.min(4, mediaW / Math.max(1, mediaH)));
+  let fitH = safeCH;
+  let fitW = Math.round(fitH * aspect);
+  if (fitW > safeCW) {
+    fitW = safeCW;
+    fitH = Math.round(fitW / aspect);
+  }
+  return { width: Math.max(120, fitW), height: Math.max(160, fitH) };
+}
+
 export function MirrorPage({
   connected,
   transportMode,
@@ -64,6 +94,7 @@ export function MirrorPage({
   remoteStream,
   remoteDiagnostics,
   decodedMetrics,
+  androidMirrorStats,
   mirrorRunning,
   mirrorStatusNote,
   accessibilityEnabled,
@@ -78,17 +109,20 @@ export function MirrorPage({
   onSendRemoteInput,
 }: MirrorPageProps) {
   const [engine, setEngine] = useState<"embedded" | "local_usb" | "local_wifi">("embedded");
-  const [maxSize, setMaxSize] = useState(1080);
-  const [maxFps, setMaxFps] = useState(60);
-  const [bitRateMbps, setBitRateMbps] = useState(8);
+  const [maxSize, setMaxSize] = useState(720);
+  const [maxFps, setMaxFps] = useState(30);
+  const [bitRateMbps, setBitRateMbps] = useState(4);
   const [forwardAudio, setForwardAudio] = useState(false);
   const [fullscreenWindow, setFullscreenWindow] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+  const [isViewportFocused, setIsViewportFocused] = useState(false);
   const [stayAwake, setStayAwake] = useState(true);
   const [wifiHost, setWifiHost] = useState("");
   const [keyDraft, setKeyDraft] = useState("");
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 720, h: 560 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pointerDownRef = useRef(false);
@@ -126,6 +160,21 @@ export function MirrorPage({
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
+
+  useEffect(() => {
+    const el = viewportBoxRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (cr.width > 0 && cr.height > 0) {
+          setBoxSize({ w: Math.floor(cr.width), h: Math.floor(cr.height) });
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isStageFullscreen]);
 
   const toggleStageFullscreen = () => {
     if (document.fullscreenElement === stageRef.current) {
@@ -194,10 +243,17 @@ export function MirrorPage({
 
   const activeW = decodedMetrics?.width ?? remoteDiagnostics.width ?? 720;
   const activeH = decodedMetrics?.height ?? remoteDiagnostics.height ?? 1600;
-  const activeFps = decodedMetrics?.fps ?? remoteDiagnostics.fps ?? 0;
+  const fitted = fitAspectBox(boxSize.w, boxSize.h, activeW, activeH);
+  const captureFps = androidMirrorStats?.captureFps ?? remoteDiagnostics.fps ?? 0;
+  const encoderFps = androidMirrorStats?.encoderFps ?? captureFps;
+  const receivedFps = decodedMetrics?.receivedFps ?? remoteDiagnostics.fps ?? 0;
+  const decodedFps = decodedMetrics?.fps ?? remoteDiagnostics.fps ?? 0;
+  const renderedFps = decodedMetrics?.renderedFps ?? decodedFps;
   const activeBitrateMbps =
     ((decodedMetrics?.bitrateBps ?? remoteDiagnostics.bitrateBps ?? 0) / 1_000_000).toFixed(1);
   const activeLatency = remoteDiagnostics.latencyMs ?? decodedMetrics?.decodeTimeMs ?? 0;
+  const droppedTotal = (decodedMetrics?.framesDropped ?? 0) + (androidMirrorStats?.droppedFrames ?? 0);
+  const queueDepth = decodedMetrics?.queueDepth ?? androidMirrorStats?.queueDepth ?? 0;
   const isUsingWebRtc = Boolean(remoteStream) || transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
   const hasH264Frame = Boolean(decodedMetrics && decodedMetrics.framesDecoded > 0);
 
@@ -230,23 +286,22 @@ export function MirrorPage({
 
         <div className="grid-4">
           <div>
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Resolution Cap</div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Resolution (Short Edge)</div>
             <select
               className="input"
               value={maxSize}
               onChange={(e) => setMaxSize(Number(e.target.value))}
             >
-              <option value={720}>720p (Lowest Latency)</option>
-              <option value={1080}>1080p (Crisp Balanced)</option>
-              <option value={1280}>1280p</option>
-              <option value={1920}>1920p (Full HD Max)</option>
+              <option value={540}>540p (Ultra Low Latency)</option>
+              <option value={720}>720p (Recommended · Crisp 30 FPS)</option>
+              <option value={1080}>1080p (Native Full HD)</option>
             </select>
           </div>
           <div>
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Frame Rate</div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Frame Rate Target</div>
             <select className="input" value={maxFps} onChange={(e) => setMaxFps(Number(e.target.value))}>
-              <option value={30}>30 FPS</option>
-              <option value={60}>60 FPS</option>
+              <option value={30}>30 FPS (Stable Recommended)</option>
+              <option value={60}>60 FPS (High Motion)</option>
             </select>
           </div>
           <div>
@@ -256,10 +311,10 @@ export function MirrorPage({
               value={bitRateMbps}
               onChange={(e) => setBitRateMbps(Number(e.target.value))}
             >
-              <option value={2}>2 Mbps (Cellular)</option>
-              <option value={4}>4 Mbps</option>
-              <option value={8}>8 Mbps (USB / LAN)</option>
-              <option value={12}>12 Mbps (High Detail)</option>
+              <option value={2}>2 Mbps (Low Bandwidth)</option>
+              <option value={4}>4 Mbps (Balanced USB / LAN)</option>
+              <option value={6}>6 Mbps (High Clarity)</option>
+              <option value={10}>10 Mbps (Max Detail)</option>
             </select>
           </div>
           <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: 6 }}>
@@ -335,7 +390,7 @@ export function MirrorPage({
                 {!connected
                   ? "Connect & authenticate on Home first"
                   : mirrorRunning
-                    ? `Active via ${streamMode || transportMode}`
+                    ? `Streaming via ${streamMode || transportMode}`
                     : "Ready for hardware MediaProjection"}
               </span>
             </>
@@ -421,19 +476,47 @@ export function MirrorPage({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              marginBottom: 10,
+              marginBottom: 8,
               fontSize: 12,
               flexWrap: "wrap",
               gap: 8,
             }}
           >
             <span style={{ fontWeight: 600 }}>
-              Live Android Display & Input {encoderName ? `(${encoderName})` : ""}
+              Live Android Display {encoderName ? `(${encoderName})` : ""}
             </span>
-            <span className="mono" style={{ color: "var(--text-muted)" }}>
-              {activeW}×{activeH} · {activeFps} FPS · {activeBitrateMbps} Mbps · {activeLatency} ms RTT ·{" "}
-              {accessibilityEnabled ? "Input Control ✓" : "View-Only"}
+            <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              {isViewportFocused && mirrorRunning && (
+                <span className="pill ok" style={{ fontSize: 11 }}>
+                  <Keyboard size={12} /> Keyboard Capture Active · Esc = Back
+                </span>
+              )}
+              <span className={`pill ${accessibilityEnabled ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+                {accessibilityEnabled ? "Remote Control ✓" : "View-Only"}
+              </span>
             </span>
+          </div>
+
+          <div
+            className="mono"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
+              gap: 6,
+              fontSize: 11,
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--bg-elevated)",
+              marginBottom: 10,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <div>Res: <strong>{activeW}×{activeH}</strong></div>
+            <div>Cap/Enc: <strong>{captureFps}/{encoderFps} FPS</strong></div>
+            <div>Recv/Dec/Ren: <strong>{receivedFps}/{decodedFps}/{renderedFps} FPS</strong></div>
+            <div>Latency: <strong>{activeLatency} ms</strong></div>
+            <div>Bitrate: <strong>{activeBitrateMbps} Mbps</strong></div>
+            <div>Drops/Queue: <strong>{droppedTotal} / {queueDepth}</strong></div>
           </div>
 
           {connected && !accessibilityEnabled && (
@@ -448,20 +531,26 @@ export function MirrorPage({
               }}
             >
               <strong>Remote touch/keyboard is view-only until enabled on Android:</strong> Open Android Settings →
-              Accessibility → Downloaded apps → <strong>BridgeOS Remote Input</strong> → Turn On. (On MIUI/Android 13
-              sideloads, tap <em>App Info (MIUI Restricted)</em> in BridgeOS → ⋮ → Allow restricted settings first.)
+              Accessibility → Downloaded apps → <strong>BridgeOS Remote Input</strong> → Turn On.
             </div>
           )}
 
-          {mirrorStatusNote && (
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
+          {(mirrorStatusNote || decodedMetrics?.lastDiagnostic) && (
+            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 8 }}>
               {mirrorStatusNote}
+              {decodedMetrics?.lastDiagnostic
+                ? ` · Decoder [${decodedMetrics.codec || "avc"}]: ${decodedMetrics.lastDiagnostic}${
+                    decodedMetrics.recoveryCount > 0 ? ` (recoveries: ${decodedMetrics.recoveryCount})` : ""
+                  }`
+                : ""}
             </div>
           )}
 
           <div
             ref={stageRef}
             tabIndex={0}
+            onFocus={() => setIsViewportFocused(true)}
+            onBlur={() => setIsViewportFocused(false)}
             onKeyDown={handleStageKeyDown}
             style={{
               background: "#090b10",
@@ -473,104 +562,115 @@ export function MirrorPage({
               justifyContent: "center",
               gap: 10,
               outline: "none",
-              minHeight: 380,
               overscrollBehavior: "contain",
             }}
           >
             <div
+              ref={viewportBoxRef}
               style={{
-                position: "relative",
-                aspectRatio: `${activeW} / ${activeH}`,
-                height: isStageFullscreen ? "84vh" : "min(58vh, 580px)",
-                maxWidth: "100%",
+                width: "100%",
+                height: isStageFullscreen ? "82vh" : "min(58vh, 580px)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                borderRadius: 12,
-                overflow: "hidden",
-                boxShadow: "0 12px 36px rgba(0,0,0,0.45)",
-                border: "1px solid rgba(255,255,255,0.12)",
-                background: "#000",
               }}
             >
-              {isUsingWebRtc ? (
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  style={{
-                    width: "100%",
-                    height: "100%",
-                    objectFit: "fill",
-                    cursor: accessibilityEnabled ? "crosshair" : "default",
-                    display: remoteStream ? "block" : "none",
-                  }}
-                  onMouseDown={(e) => {
-                    stageRef.current?.focus();
-                    pointerDownRef.current = true;
-                    sendPointer("down", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseMove={(e) => {
-                    if (!pointerDownRef.current) return;
-                    const now = performance.now();
-                    if (now - lastMoveSentRef.current < 28) return;
-                    lastMoveSentRef.current = now;
-                    sendPointer("move", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseUp={(e) => {
-                    if (!pointerDownRef.current) return;
-                    pointerDownRef.current = false;
-                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!pointerDownRef.current) return;
-                    pointerDownRef.current = false;
-                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onWheel={handleWheel}
-                />
-              ) : (
-                <canvas
-                  ref={handleCanvasRef}
-                  style={{
-                    width: "100%",
-                    height: "100%",
-                    cursor: accessibilityEnabled ? "crosshair" : "default",
-                    display: mirrorRunning || hasH264Frame ? "block" : "none",
-                  }}
-                  onMouseDown={(e) => {
-                    stageRef.current?.focus();
-                    pointerDownRef.current = true;
-                    sendPointer("down", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseMove={(e) => {
-                    if (!pointerDownRef.current) return;
-                    const now = performance.now();
-                    if (now - lastMoveSentRef.current < 28) return;
-                    lastMoveSentRef.current = now;
-                    sendPointer("move", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseUp={(e) => {
-                    if (!pointerDownRef.current) return;
-                    pointerDownRef.current = false;
-                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!pointerDownRef.current) return;
-                    pointerDownRef.current = false;
-                    sendPointer("up", e.clientX, e.clientY, e.currentTarget);
-                  }}
-                  onWheel={handleWheel}
-                />
-              )}
+              <div
+                style={{
+                  width: fitted.width,
+                  height: fitted.height,
+                  position: "relative",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderRadius: 12,
+                  overflow: "hidden",
+                  boxShadow: "0 12px 36px rgba(0,0,0,0.45)",
+                  border: isViewportFocused
+                    ? "2px solid var(--accent)"
+                    : "1px solid rgba(255,255,255,0.14)",
+                  background: "#000",
+                }}
+              >
+                {isUsingWebRtc ? (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    style={{
+                      width: "100%",
+                      height: "100%",
+                      objectFit: "fill",
+                      cursor: accessibilityEnabled ? "crosshair" : "default",
+                      display: remoteStream ? "block" : "none",
+                    }}
+                    onMouseDown={(e) => {
+                      stageRef.current?.focus();
+                      pointerDownRef.current = true;
+                      sendPointer("down", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseMove={(e) => {
+                      if (!pointerDownRef.current) return;
+                      const now = performance.now();
+                      if (now - lastMoveSentRef.current < 40) return;
+                      lastMoveSentRef.current = now;
+                      sendPointer("move", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseUp={(e) => {
+                      if (!pointerDownRef.current) return;
+                      pointerDownRef.current = false;
+                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseLeave={(e) => {
+                      if (!pointerDownRef.current) return;
+                      pointerDownRef.current = false;
+                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onWheel={handleWheel}
+                  />
+                ) : (
+                  <canvas
+                    ref={handleCanvasRef}
+                    style={{
+                      width: "100%",
+                      height: "100%",
+                      cursor: accessibilityEnabled ? "crosshair" : "default",
+                      display: mirrorRunning || hasH264Frame ? "block" : "none",
+                    }}
+                    onMouseDown={(e) => {
+                      stageRef.current?.focus();
+                      pointerDownRef.current = true;
+                      sendPointer("down", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseMove={(e) => {
+                      if (!pointerDownRef.current) return;
+                      const now = performance.now();
+                      if (now - lastMoveSentRef.current < 40) return;
+                      lastMoveSentRef.current = now;
+                      sendPointer("move", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseUp={(e) => {
+                      if (!pointerDownRef.current) return;
+                      pointerDownRef.current = false;
+                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onMouseLeave={(e) => {
+                      if (!pointerDownRef.current) return;
+                      pointerDownRef.current = false;
+                      sendPointer("up", e.clientX, e.clientY, e.currentTarget);
+                    }}
+                    onWheel={handleWheel}
+                  />
+                )}
 
-              {!remoteStream && !(mirrorRunning && hasH264Frame) && (
-                <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center", lineHeight: 1.5 }}>
-                  {mirrorRunning
-                    ? "Hardware MediaProjection started — waiting for first H.264 keyframe..."
-                    : "Click Start Live Mirror above, then tap 'Start now' on Android's screen-capture confirmation prompt."}
-                </div>
-              )}
+                {!remoteStream && !(mirrorRunning && hasH264Frame) && (
+                  <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center", lineHeight: 1.5 }}>
+                    {mirrorRunning
+                      ? "Hardware MediaProjection active — decoding first self-contained H.264 keyframe..."
+                      : "Click Start Live Mirror above, then tap 'Start now' on Android's screen-capture confirmation prompt."}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
@@ -625,7 +725,7 @@ export function MirrorPage({
           <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center" }}>
             <input
               className="input"
-              placeholder="Click phone screen to type directly on Mac keyboard, or type/paste text here..."
+              placeholder="Click phone screen above to type live from Mac keyboard, or type/paste text here..."
               value={keyDraft}
               onChange={(e) => setKeyDraft(e.target.value)}
               onKeyDown={(e) => {

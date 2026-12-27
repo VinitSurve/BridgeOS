@@ -478,19 +478,49 @@ export const desktopApi = {
     tauriInvoke<void>("send_transport_message", { messageJson }),
   sendPairingReply: (messageJson: string) =>
     tauriInvoke<void>("send_pairing_reply", { messageJson }),
-  subscribeVideoStream: async (onPacket: (packet: Uint8Array) => void): Promise<void> => {
-    if (!isTauriRuntime()) return;
-    const { Channel, invoke } = await import("@tauri-apps/api/core");
-    const channel = new Channel<ArrayBuffer | Uint8Array | number[]>((msg) => {
-      if (msg instanceof ArrayBuffer) {
-        onPacket(new Uint8Array(msg));
-      } else if (msg instanceof Uint8Array) {
-        onPacket(msg);
-      } else if (Array.isArray(msg)) {
-        onPacket(new Uint8Array(msg));
+  subscribeVideoStream: async (onPacket: (packet: Uint8Array) => void): Promise<() => void> => {
+    if (!isTauriRuntime()) return () => {};
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connectLoop = async () => {
+      if (closed) return;
+      try {
+        const { url } = await tauriInvoke<{ url: string }>("get_video_stream_endpoint");
+        if (closed) return;
+        ws = new WebSocket(url);
+        ws.binaryType = "arraybuffer";
+        ws.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            onPacket(new Uint8Array(ev.data));
+          }
+        };
+        ws.onclose = () => {
+          if (!closed) {
+            reconnectTimer = window.setTimeout(() => {
+              connectLoop().catch(() => {});
+            }, 750);
+          }
+        };
+        ws.onerror = () => {
+          ws?.close();
+        };
+      } catch {
+        if (!closed) {
+          reconnectTimer = window.setTimeout(() => {
+            connectLoop().catch(() => {});
+          }, 1000);
+        }
       }
-    });
-    await invoke("set_video_stream_channel", { channel });
+    };
+
+    await connectLoop();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
   },
 };
 

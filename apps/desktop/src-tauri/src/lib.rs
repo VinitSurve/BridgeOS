@@ -13,7 +13,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
-use transport::{AdbDeviceInfo, DiscoveredLanDevice, TransportManager, TransportStatus};
+use transport::{
+    AdbDeviceInfo, DiscoveredLanDevice, TransportManager, TransportStatus, VideoStreamEndpoint,
+};
 use uuid::Uuid;
 
 pub struct AppState {
@@ -284,12 +286,8 @@ async fn send_pairing_reply(
 }
 
 #[tauri::command]
-async fn set_video_stream_channel(
-    state: State<'_, AppState>,
-    channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
-) -> Result<(), String> {
-    state.transport_mgr.set_video_channel(channel).await;
-    Ok(())
+async fn get_video_stream_endpoint(state: State<'_, AppState>) -> Result<VideoStreamEndpoint, String> {
+    state.transport_mgr.get_video_endpoint().await
 }
 
 #[tauri::command]
@@ -489,6 +487,7 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             let transport_mgr = Arc::new(TransportManager::new());
             transport_mgr.start_local_pairing_server(app.handle().clone());
+            transport_mgr.start_local_video_server();
             transport_mgr.start_lan_discovery_listener(app.handle().clone());
 
             app.manage(AppState {
@@ -510,7 +509,7 @@ pub fn run() {
             get_transport_status,
             send_transport_message,
             send_pairing_reply,
-            set_video_stream_channel,
+            get_video_stream_endpoint,
             list_discovered_lan,
             list_paired_devices,
             upsert_paired_device,

@@ -11,12 +11,17 @@ export interface ParsedVideoPacket {
 export interface H264DecoderMetrics {
   width: number;
   height: number;
+  receivedFps: number;
   fps: number;
+  renderedFps: number;
   bitrateBps: number;
   framesDecoded: number;
   framesDropped: number;
+  queueDepth: number;
   decodeTimeMs: number;
   codec: string;
+  recoveryCount: number;
+  lastDiagnostic: string;
 }
 
 const MAGIC_0 = 0x42; // 'B'
@@ -25,6 +30,15 @@ const STREAM_VERSION = 0x01;
 const FLAG_CODEC_CONFIG = 0x01;
 const FLAG_KEY_FRAME = 0x02;
 const HEADER_BYTES = 16;
+
+function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean {
+  if (!a || !b) return false;
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export function parseH264Packet(packet: Uint8Array): ParsedVideoPacket | null {
   if (packet.byteLength <= HEADER_BYTES) return null;
@@ -52,7 +66,6 @@ export function parseH264Packet(packet: Uint8Array): ParsedVideoPacket | null {
 export function extractAnnexBNalUnits(annexB: Uint8Array): Uint8Array[] {
   const nals: Uint8Array[] = [];
   const len = annexB.byteLength;
-  let i = 0;
 
   const findStartCode = (from: number): { index: number; scLen: number } | null => {
     for (let p = from; p + 2 < len; p++) {
@@ -80,8 +93,6 @@ export function extractAnnexBNalUnits(annexB: Uint8Array): Uint8Array[] {
       nals.push(annexB.subarray(start, end));
     }
     cur = next;
-    i = end;
-    void i;
   }
   return nals;
 }
@@ -132,21 +143,27 @@ export function toAvccSample(nals: Uint8Array[]): Uint8Array {
 
 export class H264CanvasDecoder {
   private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
   private decoder: VideoDecoder | null = null;
   private sps: Uint8Array | null = null;
   private pps: Uint8Array | null = null;
+  private configuredSps: Uint8Array | null = null;
+  private configuredPps: Uint8Array | null = null;
   private configuredCodec = "";
   private configuredW = 0;
   private configuredH = 0;
   private waitingForKey = true;
   private lastKeyframeReqAt = 0;
+  private recoveryCount = 0;
+  private lastDiagnostic = "Idle";
 
   private framesDecoded = 0;
   private framesDropped = 0;
-  private statFrames = 0;
+  private statReceived = 0;
+  private statDecoded = 0;
+  private statRendered = 0;
   private statBytes = 0;
   private statWindowStart = performance.now();
-  private lastError = "";
 
   private onMetrics: (m: H264DecoderMetrics) => void;
   private onRequestKeyframe: () => void;
@@ -161,6 +178,7 @@ export class H264CanvasDecoder {
 
   attachCanvas(canvas: HTMLCanvasElement | null): void {
     this.canvas = canvas;
+    this.ctx = canvas ? canvas.getContext("2d", { alpha: false, desynchronized: true }) : null;
   }
 
   pushPacket(raw: Uint8Array): void {
@@ -171,7 +189,6 @@ export class H264CanvasDecoder {
     const nals = extractAnnexBNalUnits(pkt.payload);
     if (nals.length === 0) return;
 
-    let updatedConfig = false;
     const sliceNals: Uint8Array[] = [];
     let hasIdr = pkt.isKeyFrame;
 
@@ -179,47 +196,50 @@ export class H264CanvasDecoder {
       const nalType = (nal[0] ?? 0) & 0x1f;
       if (nalType === 7) {
         this.sps = nal.slice();
-        updatedConfig = true;
       } else if (nalType === 8) {
         this.pps = nal.slice();
-        updatedConfig = true;
       } else {
         if (nalType === 5) hasIdr = true;
         sliceNals.push(nal);
       }
     }
 
-    if (updatedConfig || !this.decoder || this.decoder.state === "closed") {
-      if (this.sps && this.pps) {
-        if (
-          updatedConfig ||
-          !this.decoder ||
-          this.decoder.state === "closed" ||
-          this.configuredW !== pkt.width ||
-          this.configuredH !== pkt.height
-        ) {
-          this.configureDecoder(this.sps, this.pps, pkt.width, pkt.height);
-        }
+    // Only reconfigure if decoder is uninitialized/closed OR SPS/PPS/resolution actually changed
+    if (this.sps && this.pps) {
+      const configChanged =
+        !this.decoder ||
+        this.decoder.state !== "configured" ||
+        this.configuredW !== pkt.width ||
+        this.configuredH !== pkt.height ||
+        !bytesEqual(this.configuredSps, this.sps) ||
+        !bytesEqual(this.configuredPps, this.pps);
+      if (configChanged) {
+        this.configureDecoder(this.sps, this.pps, pkt.width, pkt.height);
       }
     }
 
     if (sliceNals.length === 0) return;
+    this.statReceived++;
 
     if (!this.decoder || this.decoder.state !== "configured") {
+      this.lastDiagnostic = "Waiting for SPS/PPS codec configuration";
       this.maybeRequestKeyframe();
       return;
     }
 
     if (this.waitingForKey) {
       if (!hasIdr) {
+        this.framesDropped++;
+        this.lastDiagnostic = "Waiting for IDR keyframe before decoding P-frames";
         this.maybeRequestKeyframe();
         return;
       }
       this.waitingForKey = false;
+      this.lastDiagnostic = "Decoding active";
     }
 
-    // Backpressure: drop non-keyframes if decoder queue builds up
-    if (this.decoder.decodeQueueSize > 4 && !hasIdr) {
+    // Drop stale non-key delta frames if decoder queue builds up
+    if (this.decoder.decodeQueueSize > 3 && !hasIdr) {
       this.framesDropped++;
       return;
     }
@@ -234,9 +254,10 @@ export class H264CanvasDecoder {
           data: sample,
         }),
       );
-    } catch {
-      this.waitingForKey = true;
-      this.maybeRequestKeyframe();
+    } catch (err) {
+      this.recoveryCount++;
+      this.lastDiagnostic = `Decode exception (${String(err)}); resetting decoder`;
+      this.resetAndRecover();
     }
   }
 
@@ -251,16 +272,37 @@ export class H264CanvasDecoder {
     this.decoder = null;
     this.sps = null;
     this.pps = null;
+    this.configuredSps = null;
+    this.configuredPps = null;
     this.configuredCodec = "";
     this.configuredW = 0;
     this.configuredH = 0;
     this.waitingForKey = true;
     this.framesDecoded = 0;
     this.framesDropped = 0;
+    this.statReceived = 0;
+    this.statDecoded = 0;
+    this.statRendered = 0;
+    this.statBytes = 0;
+    this.recoveryCount = 0;
+    this.lastDiagnostic = "Idle";
   }
 
-  getLastError(): string {
-    return this.lastError;
+  private resetAndRecover(): void {
+    try {
+      if (this.decoder && this.decoder.state !== "closed") {
+        this.decoder.reset();
+      }
+    } catch {
+      this.decoder = null;
+    }
+    this.configuredSps = null;
+    this.configuredPps = null;
+    this.waitingForKey = true;
+    if (this.sps && this.pps && this.configuredW > 0 && this.configuredH > 0) {
+      this.configureDecoder(this.sps, this.pps, this.configuredW, this.configuredH);
+    }
+    this.maybeRequestKeyframe();
   }
 
   private configureDecoder(sps: Uint8Array, pps: Uint8Array, width: number, height: number): void {
@@ -270,19 +312,20 @@ export class H264CanvasDecoder {
         this.decoder = new VideoDecoder({
           output: (frame: VideoFrame) => {
             try {
+              this.framesDecoded++;
+              this.statDecoded++;
               const c = this.canvas;
               if (c) {
                 if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) {
                   c.width = frame.displayWidth;
                   c.height = frame.displayHeight;
+                  this.ctx = c.getContext("2d", { alpha: false, desynchronized: true });
                 }
-                const ctx = c.getContext("2d");
-                if (ctx) {
-                  ctx.drawImage(frame, 0, 0, c.width, c.height);
+                if (this.ctx) {
+                  this.ctx.drawImage(frame, 0, 0, c.width, c.height);
+                  this.statRendered++;
                 }
               }
-              this.framesDecoded++;
-              this.statFrames++;
               const now = performance.now();
               const elapsed = now - this.statWindowStart;
               if (elapsed >= 500) {
@@ -290,14 +333,21 @@ export class H264CanvasDecoder {
                 this.onMetrics({
                   width: frame.displayWidth,
                   height: frame.displayHeight,
-                  fps: Math.round(this.statFrames / sec),
+                  receivedFps: Math.round(this.statReceived / sec),
+                  fps: Math.round(this.statDecoded / sec),
+                  renderedFps: Math.round(this.statRendered / sec),
                   bitrateBps: Math.round((this.statBytes * 8) / sec),
                   framesDecoded: this.framesDecoded,
                   framesDropped: this.framesDropped,
-                  decodeTimeMs: Math.round(elapsed / Math.max(1, this.statFrames)),
+                  queueDepth: this.decoder?.decodeQueueSize ?? 0,
+                  decodeTimeMs: Math.round(elapsed / Math.max(1, this.statDecoded)),
                   codec: this.configuredCodec,
+                  recoveryCount: this.recoveryCount,
+                  lastDiagnostic: this.lastDiagnostic,
                 });
-                this.statFrames = 0;
+                this.statReceived = 0;
+                this.statDecoded = 0;
+                this.statRendered = 0;
                 this.statBytes = 0;
                 this.statWindowStart = now;
               }
@@ -306,9 +356,9 @@ export class H264CanvasDecoder {
             }
           },
           error: (err: DOMException) => {
-            this.lastError = err.message;
-            this.waitingForKey = true;
-            this.maybeRequestKeyframe();
+            this.recoveryCount++;
+            this.lastDiagnostic = `VideoDecoder error (${err.message}); requesting keyframe`;
+            this.resetAndRecover();
           },
         });
       }
@@ -320,18 +370,22 @@ export class H264CanvasDecoder {
         optimizeForLatency: true,
         hardwareAcceleration: "prefer-hardware",
       });
+      this.configuredSps = sps.slice();
+      this.configuredPps = pps.slice();
       this.configuredCodec = codec;
       this.configuredW = width;
       this.configuredH = height;
       this.waitingForKey = true;
+      this.lastDiagnostic = `Configured ${codec} (${width}x${height})`;
     } catch (err) {
-      this.lastError = String(err);
+      this.recoveryCount++;
+      this.lastDiagnostic = `Configure failed: ${String(err)}`;
     }
   }
 
   private maybeRequestKeyframe(): void {
     const now = Date.now();
-    if (now - this.lastKeyframeReqAt > 1500) {
+    if (now - this.lastKeyframeReqAt > 1200) {
       this.lastKeyframeReqAt = now;
       this.onRequestKeyframe();
     }

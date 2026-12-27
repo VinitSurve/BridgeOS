@@ -13,6 +13,7 @@ import {
   parseH264Packet,
   toAvccSample,
 } from "../src/services/h264Decoder";
+import { fitAspectBox } from "../src/pages/MirrorPage";
 
 describe("@bridgeos/desktop", () => {
   it("uses zero-cost defaults with deployed free-tier Cloudflare signaling URL and no pre-billed TURN", () => {
@@ -92,5 +93,16 @@ describe("@bridgeos/desktop", () => {
     const avccSample = toAvccSample([idr]);
     const sampleDv = new DataView(avccSample.buffer);
     expect(sampleDv.getUint32(0, false)).toBe(idr.byteLength);
+  });
+
+  it("fits portrait and landscape aspect ratios accurately inside any resized window", () => {
+    const portraitWideWin = fitAspectBox(900, 580, 720, 1600);
+    expect(portraitWideWin).toEqual({ width: 261, height: 580 });
+
+    const portraitNarrowWin = fitAspectBox(200, 580, 720, 1600);
+    expect(portraitNarrowWin).toEqual({ width: 200, height: 444 });
+
+    const landscapeWin = fitAspectBox(800, 580, 1600, 720);
+    expect(landscapeWin).toEqual({ width: 800, height: 360 });
   });
 });

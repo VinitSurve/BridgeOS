@@ -108,6 +108,15 @@ export function App() {
   const [mirrorEncoderName, setMirrorEncoderName] = useState<string>("");
   const [mirrorStreamMode, setMirrorStreamMode] = useState<string>("");
   const [decodedMetrics, setDecodedMetrics] = useState<H264DecoderMetrics | null>(null);
+  const [androidMirrorStats, setAndroidMirrorStats] = useState<{
+    captureFps: number;
+    encoderFps: number;
+    sentFps: number;
+    droppedFrames: number;
+    queueDepth: number;
+    gesturesCompleted: number;
+    gesturesCancelled: number;
+  } | null>(null);
   const videoDecoderRef = useRef<H264CanvasDecoder | null>(null);
 
   const replayGuardRef = useRef(new ReplayGuard());
@@ -581,6 +590,21 @@ export function App() {
         if (typeof payload.encoderName === "string") setMirrorEncoderName(payload.encoderName);
         if (typeof payload.streamMode === "string") setMirrorStreamMode(payload.streamMode);
         if (
+          typeof payload.captureFps === "number" ||
+          typeof payload.sentFps === "number" ||
+          typeof payload.droppedFrames === "number"
+        ) {
+          setAndroidMirrorStats({
+            captureFps: Number(payload.captureFps ?? payload.fps ?? 0),
+            encoderFps: Number(payload.fps ?? 0),
+            sentFps: Number(payload.sentFps ?? 0),
+            droppedFrames: Number(payload.droppedFrames ?? 0),
+            queueDepth: Number(payload.queueDepth ?? 0),
+            gesturesCompleted: Number(payload.gesturesCompleted ?? 0),
+            gesturesCancelled: Number(payload.gesturesCancelled ?? 0),
+          });
+        }
+        if (
           typeof payload.width === "number" ||
           typeof payload.height === "number" ||
           typeof payload.fps === "number" ||
@@ -632,9 +656,13 @@ export function App() {
         },
       });
     }
+    let unsubVideo: (() => void) | undefined;
     desktopApi
       .subscribeVideoStream((pkt) => {
         videoDecoderRef.current?.pushPacket(pkt);
+      })
+      .then((fn) => {
+        unsubVideo = fn;
       })
       .catch(() => {});
 
@@ -662,6 +690,10 @@ export function App() {
           setTransportMode("disconnected");
           setAuthState("unauthenticated");
           setActivePeerId(undefined);
+          setRemoteControlActive(false);
+          setDecodedMetrics(null);
+          setAndroidMirrorStats(null);
+          videoDecoderRef.current?.reset();
           setTransportEndpoint(e.payload.endpoint);
           setTransportError(e.payload.lastError);
         }
@@ -684,6 +716,7 @@ export function App() {
     }, 3000);
 
     return () => {
+      unsubVideo?.();
       unlistenMsg?.();
       unlistenTransport?.();
       unlistenLan?.();
@@ -1219,6 +1252,7 @@ export function App() {
               remoteStream={remoteStream}
               remoteDiagnostics={remoteDiagnostics}
               decodedMetrics={decodedMetrics}
+              androidMirrorStats={androidMirrorStats}
               mirrorRunning={remoteControlActive}
               mirrorStatusNote={mirrorStatusNote}
               accessibilityEnabled={mirrorAccessibilityEnabled}
@@ -1241,6 +1275,7 @@ export function App() {
               onStartRemoteMirror={async (opts) => {
                 videoDecoderRef.current?.reset();
                 setDecodedMetrics(null);
+                setAndroidMirrorStats(null);
                 setMirrorStatusNote("Waiting for MediaProjection approval on Android phone...");
                 await sendMessage("mirror.start_req", opts);
               }}
@@ -1248,6 +1283,7 @@ export function App() {
                 videoDecoderRef.current?.reset();
                 setRemoteControlActive(false);
                 setDecodedMetrics(null);
+                setAndroidMirrorStats(null);
                 await sendMessage("mirror.stop_req", {});
               }}
               onRequestKeyframe={() => sendMessage("mirror.keyframe_req", {}).catch(() => {})}

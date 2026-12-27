@@ -17,16 +17,33 @@ import android.view.Surface
 import android.view.WindowManager
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class H264PipelineStats(
+    val width: Int,
+    val height: Int,
+    val captureFps: Int,
+    val encoderFps: Int,
+    val sentFps: Int,
+    val droppedFrames: Int,
+    val bitrateBps: Int,
+    val encoderName: String,
+    val queueDepth: Int,
+)
 
 /**
  * Hardware-accelerated H.264 (video/avc) MediaProjection screen streamer for authenticated
- * USB and local Wi-Fi WebSocket transports. Handles orientation/resolution changes cleanly.
+ * USB and local Wi-Fi WebSocket transports.
+ * - Caps short edge (720p = 720x1600, 1080p = 1080x2400) aligned to 16px for MediaTek AVC.
+ * - Makes every keyframe self-contained (prepends SPS+PPS) so decoders never black-screen.
+ * - Uses a bounded 2-slot conflated sender queue so USB socket backpressure drops stale delta frames
+ *   without stalling MediaCodec or starving control/input traffic.
  */
 class ScreenH264Streamer(
     private val context: Context,
     private val onEncodedPacket: (ByteArray) -> Boolean,
-    private val onStats: (width: Int, height: Int, fps: Int, bitrateBps: Int, encoderName: String) -> Unit,
+    private val onStats: (H264PipelineStats) -> Unit,
     private val onStopped: (reason: String) -> Unit,
 ) {
     companion object {
@@ -37,7 +54,13 @@ class ScreenH264Streamer(
         const val FLAG_CODEC_CONFIG: Int = 0x01
         const val FLAG_KEY_FRAME: Int = 0x02
         private const val HEADER_BYTES = 16
+        private const val MAX_QUEUE_DEPTH = 2
     }
+
+    private data class QueuedPacket(
+        val bytes: ByteArray,
+        val isEssential: Boolean, // SPS/PPS config or IDR keyframe
+    )
 
     private val running = AtomicBoolean(false)
     private var mediaProjection: MediaProjection? = null
@@ -45,16 +68,32 @@ class ScreenH264Streamer(
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var drainThread: Thread? = null
+    private var senderThread: Thread? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private var callbackRegistered = false
 
-    private var requestedMaxSize = 1080
+    private val queueLock = Object()
+    private val sendQueue = ArrayDeque<QueuedPacket>(4)
+
+    private var requestedMaxSize = 720
     private var requestedFps = 30
-    private var requestedBitRate = 6_000_000
+    private var targetBitRate = 4_000_000
+    private var activeBitRate = 4_000_000
     private var currentWidth = 720
     private var currentHeight = 1600
     private var currentDpi = 320
+
+    @Volatile
+    private var cachedConfigNalBytes: ByteArray? = null
+
+    @Volatile
     private var cachedConfigPacket: ByteArray? = null
+
+    @Volatile
+    private var statsSentFrames = 0
+
+    @Volatile
+    private var statsDroppedFrames = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val displayManager by lazy {
@@ -73,15 +112,16 @@ class ScreenH264Streamer(
     @Synchronized
     fun start(
         projection: MediaProjection,
-        maxSize: Int = 1080,
+        maxSize: Int = 720,
         fps: Int = 30,
-        bitRateBps: Int = 6_000_000,
+        bitRateBps: Int = 4_000_000,
     ) {
         stopInternal(notify = false)
         mediaProjection = projection
         requestedMaxSize = maxSize.coerceIn(480, 1920)
         requestedFps = fps.coerceIn(15, 60)
-        requestedBitRate = bitRateBps.coerceIn(1_000_000, 16_000_000)
+        targetBitRate = bitRateBps.coerceIn(1_000_000, 16_000_000)
+        activeBitRate = targetBitRate
 
         if (!callbackRegistered) {
             projection.registerCallback(projectionCallback, mainHandler)
@@ -91,6 +131,7 @@ class ScreenH264Streamer(
         registerDisplayRotationListener()
         running.set(true)
         BridgeAccessibilityService.remoteSessionAuthorized = true
+        startSenderThread()
         startEncoderPipeline()
     }
 
@@ -114,12 +155,73 @@ class ScreenH264Streamer(
     }
 
     fun resendCodecConfig() {
-        val cfg = cachedConfigPacket ?: return
-        if (running.get()) {
-            onEncodedPacket(cfg)
-            requestKeyFrame()
+        if (!running.get()) return
+        cachedConfigPacket?.let { enqueuePacket(it, isEssential = true) }
+        requestKeyFrame()
+    }
+
+    private fun startSenderThread() {
+        synchronized(queueLock) {
+            sendQueue.clear()
+        }
+        senderThread = Thread(
+            {
+                while (running.get()) {
+                    val item: QueuedPacket? = synchronized(queueLock) {
+                        while (running.get() && sendQueue.isEmpty()) {
+                            try {
+                                queueLock.wait(250L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                        if (sendQueue.isNotEmpty()) sendQueue.removeFirst() else null
+                    }
+                    if (item == null) continue
+                    val ok = onEncodedPacket(item.bytes)
+                    if (!ok) {
+                        Log.w(TAG, "Outbound transport rejected video frame; stopping capture")
+                        mainHandler.post { stop("Transport closed during mirroring") }
+                        break
+                    }
+                    statsSentFrames++
+                }
+            },
+            "BridgeH264Sender",
+        ).apply { start() }
+    }
+
+    private fun enqueuePacket(packet: ByteArray, isEssential: Boolean) {
+        synchronized(queueLock) {
+            if (!running.get()) return
+            if (sendQueue.size >= MAX_QUEUE_DEPTH) {
+                // Evict oldest non-essential delta frame first
+                val iter = sendQueue.iterator()
+                var evicted = false
+                while (iter.hasNext()) {
+                    if (!iter.next().isEssential) {
+                        iter.remove()
+                        evicted = true
+                        statsDroppedFrames++
+                        break
+                    }
+                }
+                if (!evicted) {
+                    if (!isEssential) {
+                        statsDroppedFrames++
+                        return
+                    }
+                    // Even if full of keyframes, keep bounded by dropping oldest
+                    sendQueue.removeFirst()
+                    statsDroppedFrames++
+                }
+            }
+            sendQueue.addLast(QueuedPacket(packet, isEssential))
+            queueLock.notifyAll()
         }
     }
+
+    private fun currentQueueDepth(): Int = synchronized(queueLock) { sendQueue.size }
 
     private fun startEncoderPipeline() {
         val (w, h, dpi) = computeAlignedDisplaySize(requestedMaxSize)
@@ -132,13 +234,18 @@ class ScreenH264Streamer(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
             )
-            setInteger(MediaFormat.KEY_BIT_RATE, requestedBitRate)
+            setInteger(MediaFormat.KEY_BIT_RATE, activeBitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, requestedFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
             )
+            // Keep outputting frames on static screens & trigger immediate keyframe on start
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
@@ -174,7 +281,7 @@ class ScreenH264Streamer(
         } catch (_: Exception) {
             "hardware-avc"
         }
-        Log.i(TAG, "Started H.264 encoder=$encoderName ${w}x${h}@${requestedFps}fps bitrate=$requestedBitRate")
+        Log.i(TAG, "Started H.264 encoder=$encoderName ${w}x${h}@${requestedFps}fps bitrate=$activeBitRate")
 
         drainThread = Thread(
             {
@@ -192,81 +299,146 @@ class ScreenH264Streamer(
     ) {
         val info = MediaCodec.BufferInfo()
         var statWindowStart = System.currentTimeMillis()
-        var statFrames = 0
+        var statEncodedFrames = 0
         var statBytes = 0L
+        var consecutiveHighDropWindows = 0
+        var consecutiveCleanWindows = 0
+        statsSentFrames = 0
+        statsDroppedFrames = 0
 
         while (running.get() && mediaCodec === codec) {
             val outIdx = try {
-                codec.dequeueOutputBuffer(info, 20_000L)
+                codec.dequeueOutputBuffer(info, 25_000L)
             } catch (_: Exception) {
                 break
             }
-            if (outIdx < 0) {
-                val now = System.currentTimeMillis()
-                if (now - statWindowStart >= 1000L) {
-                    val elapsedSec = ((now - statWindowStart).coerceAtLeast(1L)) / 1000.0
-                    val measuredFps = (statFrames / elapsedSec).toInt()
-                    val measuredBitrate = ((statBytes * 8) / elapsedSec).toInt()
-                    onStats(width, height, measuredFps, measuredBitrate, encoderName)
-                    statWindowStart = now
-                    statFrames = 0
-                    statBytes = 0L
-                }
-                continue
-            }
 
-            try {
-                val buf = codec.getOutputBuffer(outIdx)
-                if (buf != null && info.size > 0) {
-                    buf.position(info.offset)
-                    buf.limit(info.offset + info.size)
-                    val nalBytes = ByteArray(info.size)
-                    buf.get(nalBytes)
-
-                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                    var packetFlags = 0
-                    if (isConfig) packetFlags = packetFlags or FLAG_CODEC_CONFIG
-                    if (isKey) packetFlags = packetFlags or FLAG_KEY_FRAME
-
-                    val packet = buildPacket(
-                        flags = packetFlags,
-                        ptsUs = info.presentationTimeUs,
-                        width = width,
-                        height = height,
-                        payload = nalBytes,
-                    )
-                    if (isConfig) {
-                        cachedConfigPacket = packet
-                    }
-                    if (!onEncodedPacket(packet)) {
-                        Log.w(TAG, "Outbound transport rejected video frame; stopping capture")
-                        mainHandler.post { stop("Transport closed during mirroring") }
-                        break
-                    }
-                    if (!isConfig) {
-                        statFrames++
-                        statBytes += nalBytes.size
-                    }
-                }
-            } finally {
+            if (outIdx >= 0) {
                 try {
-                    codec.releaseOutputBuffer(outIdx, false)
-                } catch (_: Exception) {
+                    val buf = codec.getOutputBuffer(outIdx)
+                    if (buf != null && info.size > 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        val nalBytes = ByteArray(info.size)
+                        buf.get(nalBytes)
+
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                        if (isConfig) {
+                            cachedConfigNalBytes = nalBytes
+                            val cfgPkt = buildPacket(
+                                flags = FLAG_CODEC_CONFIG,
+                                ptsUs = info.presentationTimeUs,
+                                width = width,
+                                height = height,
+                                payload = nalBytes,
+                            )
+                            cachedConfigPacket = cfgPkt
+                            enqueuePacket(cfgPkt, isEssential = true)
+                        } else {
+                            // Make every keyframe self-contained (SPS+PPS + IDR) to eliminate black screens
+                            var finalPayload = nalBytes
+                            var packetFlags = if (isKey) FLAG_KEY_FRAME else 0
+                            if (isKey) {
+                                val cfg = cachedConfigNalBytes
+                                if (cfg != null && !startsWithSps(nalBytes)) {
+                                    finalPayload = ByteArray(cfg.size + nalBytes.size)
+                                    System.arraycopy(cfg, 0, finalPayload, 0, cfg.size)
+                                    System.arraycopy(nalBytes, 0, finalPayload, cfg.size, nalBytes.size)
+                                    packetFlags = FLAG_CODEC_CONFIG or FLAG_KEY_FRAME
+                                }
+                            }
+                            val packet = buildPacket(
+                                flags = packetFlags,
+                                ptsUs = info.presentationTimeUs,
+                                width = width,
+                                height = height,
+                                payload = finalPayload,
+                            )
+                            enqueuePacket(packet, isEssential = isKey)
+                            statEncodedFrames++
+                            statBytes += finalPayload.size
+                        }
+                    }
+                } finally {
+                    try {
+                        codec.releaseOutputBuffer(outIdx, false)
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
             val now = System.currentTimeMillis()
             if (now - statWindowStart >= 1000L) {
                 val elapsedSec = ((now - statWindowStart).coerceAtLeast(1L)) / 1000.0
-                val measuredFps = (statFrames / elapsedSec).toInt()
+                val encodedFps = (statEncodedFrames / elapsedSec).toInt()
+                val sentFps = (statsSentFrames / elapsedSec).toInt()
                 val measuredBitrate = ((statBytes * 8) / elapsedSec).toInt()
-                onStats(width, height, measuredFps, measuredBitrate, encoderName)
+                val drops = statsDroppedFrames
+
+                // Adaptive bitrate control under sustained transport backpressure
+                if (drops >= 3) {
+                    consecutiveHighDropWindows++
+                    consecutiveCleanWindows = 0
+                    if (consecutiveHighDropWindows >= 2 && activeBitRate > 1_500_000) {
+                        val nextBr = ((activeBitRate * 3) / 4).coerceAtLeast(1_500_000)
+                        applyDynamicBitrate(codec, nextBr)
+                        consecutiveHighDropWindows = 0
+                    }
+                } else if (drops == 0 && encodedFps > 0) {
+                    consecutiveHighDropWindows = 0
+                    consecutiveCleanWindows++
+                    if (consecutiveCleanWindows >= 5 && activeBitRate < targetBitRate) {
+                        val nextBr = ((activeBitRate * 5) / 4).coerceAtMost(targetBitRate)
+                        applyDynamicBitrate(codec, nextBr)
+                        consecutiveCleanWindows = 0
+                    }
+                }
+
+                onStats(
+                    H264PipelineStats(
+                        width = width,
+                        height = height,
+                        captureFps = encodedFps,
+                        encoderFps = encodedFps,
+                        sentFps = sentFps,
+                        droppedFrames = drops,
+                        bitrateBps = measuredBitrate,
+                        encoderName = encoderName,
+                        queueDepth = currentQueueDepth(),
+                    ),
+                )
                 statWindowStart = now
-                statFrames = 0
+                statEncodedFrames = 0
                 statBytes = 0L
+                statsSentFrames = 0
+                statsDroppedFrames = 0
             }
         }
+    }
+
+    private fun applyDynamicBitrate(codec: MediaCodec, nextBitRate: Int) {
+        if (nextBitRate == activeBitRate) return
+        activeBitRate = nextBitRate
+        try {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBitRate)
+            }
+            codec.setParameters(params)
+            Log.i(TAG, "Adaptive bitrate adjusted to ${nextBitRate / 1000} kbps")
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startsWithSps(buf: ByteArray): Boolean {
+        if (buf.size < 5) return false
+        val offset = when {
+            buf[0] == 0.toByte() && buf[1] == 0.toByte() && buf[2] == 0.toByte() && buf[3] == 1.toByte() -> 4
+            buf[0] == 0.toByte() && buf[1] == 0.toByte() && buf[2] == 1.toByte() -> 3
+            else -> return false
+        }
+        return (buf[offset].toInt() and 0x1f) == 7
     }
 
     private fun buildPacket(
@@ -289,7 +461,11 @@ class ScreenH264Streamer(
         return out
     }
 
-    private fun computeAlignedDisplaySize(maxSize: Int): Triple<Int, Int, Int> {
+    /**
+     * Scales using the SHORT edge (so 720 = 720x1600, 1080 = 1080x2400 on Redmi 10 Prime),
+     * swaps cleanly in landscape (1600x720), and aligns both axes to 16px for hardware AVC.
+     */
+    private fun computeAlignedDisplaySize(shortEdgeCap: Int): Triple<Int, Int, Int> {
         val dm = DisplayMetrics()
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         @Suppress("DEPRECATION")
@@ -298,8 +474,8 @@ class ScreenH264Streamer(
         val rawW = dm.widthPixels.coerceAtLeast(480)
         val rawH = dm.heightPixels.coerceAtLeast(480)
         val dpi = dm.densityDpi.coerceIn(160, 640)
-        val longEdge = maxOf(rawW, rawH)
-        val scale = if (longEdge > maxSize) maxSize.toDouble() / longEdge.toDouble() else 1.0
+        val shortEdge = minOf(rawW, rawH)
+        val scale = if (shortEdge > shortEdgeCap) shortEdgeCap.toDouble() / shortEdge.toDouble() else 1.0
 
         val scaledW = ((rawW * scale).toInt() / 16) * 16
         val scaledH = ((rawH * scale).toInt() / 16) * 16
@@ -349,7 +525,7 @@ class ScreenH264Streamer(
         } catch (_: Exception) {
         }
         try {
-            drainThread?.join(300)
+            drainThread?.join(350)
         } catch (_: Exception) {
         }
         drainThread = null
@@ -375,9 +551,19 @@ class ScreenH264Streamer(
 
     private fun stopInternal(notify: Boolean, reason: String? = null) {
         running.set(false)
+        synchronized(queueLock) {
+            sendQueue.clear()
+            queueLock.notifyAll()
+        }
+        try {
+            senderThread?.join(350)
+        } catch (_: Exception) {
+        }
+        senderThread = null
         BridgeAccessibilityService.remoteSessionAuthorized = false
         unregisterDisplayRotationListener()
         releaseEncoderOnly()
+        cachedConfigNalBytes = null
         cachedConfigPacket = null
         mediaProjection?.let { proj ->
             if (callbackRegistered) {

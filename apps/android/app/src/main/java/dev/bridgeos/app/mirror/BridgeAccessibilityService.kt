@@ -2,12 +2,17 @@ package dev.bridgeos.app.mirror
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 object RemoteInputSanitizer {
@@ -24,12 +29,17 @@ object RemoteInputSanitizer {
 class BridgeAccessibilityService : AccessibilityService() {
 
     companion object {
+        private const val TAG = "BridgeAccessibility"
+
         @Volatile
         var instance: BridgeAccessibilityService? = null
             private set
 
         @Volatile
         var remoteSessionAuthorized: Boolean = false
+
+        val gesturesCompleted = AtomicLong(0)
+        val gesturesCancelled = AtomicLong(0)
     }
 
     private var activeStrokePath: Path? = null
@@ -38,6 +48,17 @@ class BridgeAccessibilityService : AccessibilityService() {
     private var lastX: Float = 0f
     private var lastY: Float = 0f
     private var strokeStartMs: Long = 0L
+
+    private val gestureCallback = object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            gesturesCompleted.incrementAndGet()
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            val count = gesturesCancelled.incrementAndGet()
+            Log.w(TAG, "Accessibility gesture cancelled (totalCancelled=$count)")
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -96,7 +117,15 @@ class BridgeAccessibilityService : AccessibilityService() {
                         )
                         activeStrokePath = null
                         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
-                        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                        dispatchGesture(
+                            GestureDescription.Builder().addStroke(stroke).build(),
+                            gestureCallback,
+                            null,
+                        )
+                    }
+                    "cancel" -> {
+                        activeStrokePath = null
+                        true
                     }
                     else -> false
                 }
@@ -115,7 +144,11 @@ class BridgeAccessibilityService : AccessibilityService() {
                     lineTo(endX, endY)
                 }
                 val stroke = GestureDescription.StrokeDescription(path, 0L, 180L)
-                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                dispatchGesture(
+                    GestureDescription.Builder().addStroke(stroke).build(),
+                    gestureCallback,
+                    null,
+                )
             }
             "nav" -> {
                 when (payload.optString("button")) {
@@ -130,7 +163,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             "key" -> {
                 val text = payload.optString("text", "")
                 val keyCode = payload.optInt("keyCode", 0)
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                val focused = findFocusedInputNode()
+                if (focused == null) {
+                    Log.w(TAG, "No focused AccessibilityNodeInfo input found for keyCode=$keyCode")
+                    return false
+                }
                 val existing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText) {
                     ""
                 } else {
@@ -155,17 +192,52 @@ class BridgeAccessibilityService : AccessibilityService() {
                         updated,
                     )
                 }
-                val applied = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                var applied = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                 if (applied) {
                     val selArgs = Bundle().apply {
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, updated.length)
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, updated.length)
                     }
                     focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                } else if (text.isNotEmpty()) {
+                    // Fallback for custom editors/WebViews that reject ACTION_SET_TEXT
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("bridge_input", text))
+                        applied = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Clipboard paste fallback failed: ${e.message}")
+                    }
                 }
                 applied
             }
             else -> false
         }
+    }
+
+    private fun findFocusedInputNode(): AccessibilityNodeInfo? {
+        rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (winList != null) {
+            for (win in winList) {
+                val found = win.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (found != null) return found
+            }
+        }
+        return rootInActiveWindow?.let { findEditableDescendant(it) }
+    }
+
+    private fun findEditableDescendant(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isEditable && node.isFocused) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val match = findEditableDescendant(child)
+            if (match != null) return match
+        }
+        return null
     }
 }

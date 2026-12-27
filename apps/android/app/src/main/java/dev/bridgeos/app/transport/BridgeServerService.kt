@@ -46,6 +46,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +68,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 data class BridgeRuntimeState(
@@ -121,6 +123,11 @@ class BridgeServerService : Service() {
 
     private val binder = LocalBinder()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Strict FIFO dispatcher for inbound control & touch events so down -> move -> up never reorder
+    private val controlFifoDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BridgeControlFIFO").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val controlScope = CoroutineScope(SupervisorJob() + controlFifoDispatcher)
 
     lateinit var crypto: CryptoManager
         private set
@@ -234,19 +241,25 @@ class BridgeServerService : Service() {
                     false
                 }
             },
-            onStats = { width, height, fps, bitrateBps, encoderName ->
+            onStats = { stats ->
                 sendSignedToActiveMac(
                     "mirror.status",
                     JSONObject().apply {
                         put("running", true)
                         put("streamMode", "${_state.value.activeTransport}_h264")
-                        put("width", width)
-                        put("height", height)
-                        put("fps", fps)
-                        put("bitrateBps", bitrateBps)
-                        put("encoderName", encoderName)
+                        put("width", stats.width)
+                        put("height", stats.height)
+                        put("captureFps", stats.captureFps)
+                        put("fps", stats.encoderFps)
+                        put("sentFps", stats.sentFps)
+                        put("droppedFrames", stats.droppedFrames)
+                        put("queueDepth", stats.queueDepth)
+                        put("bitrateBps", stats.bitrateBps)
+                        put("encoderName", stats.encoderName)
                         put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
-                        put("note", "Streaming H.264 ${width}x$height @ ${fps}fps ($encoderName)")
+                        put("gesturesCompleted", BridgeAccessibilityService.gesturesCompleted.get())
+                        put("gesturesCancelled", BridgeAccessibilityService.gesturesCancelled.get())
+                        put("note", "Streaming H.264 ${stats.width}x${stats.height} @ ${stats.sentFps}fps (${stats.encoderName})")
                     },
                 )
             },
@@ -328,6 +341,8 @@ class BridgeServerService : Service() {
         signalingSocket?.close(1000, "Service stopped")
         pairingSocket?.close(1000, "Service stopped")
         scope.cancel()
+        controlScope.cancel()
+        controlFifoDispatcher.close()
     }
 
     fun emergencyDisconnect() {
@@ -803,6 +818,14 @@ class BridgeServerService : Service() {
 
     private inner class BridgeWsServer(addr: InetSocketAddress) : WebSocketServer(addr) {
         override fun onOpen(conn: org.java_websocket.WebSocket, handshake: ClientHandshake?) {
+            val prev = activeClientSocket
+            if (prev != null && prev !== conn && prev.isOpen) {
+                Log.i(TAG, "[TRANSPORT] Closing superseded WebSocket before attaching new connection")
+                try {
+                    prev.close(1000, "superseded")
+                } catch (_: Exception) {
+                }
+            }
             activeClientSocket = conn
             val remoteIp = conn.remoteSocketAddress?.address?.hostAddress ?: ""
             val mode = if (remoteIp == "127.0.0.1" || remoteIp == "::1") "usb" else "lan"
@@ -813,7 +836,7 @@ class BridgeServerService : Service() {
                 lastFailureCode = null,
                 lastStatusNote = "Transport open via ${mode.uppercase()} — awaiting auth handshake",
             )
-            updateNotification("Transport open (${mode.uppercase()}) — awaiting auth")
+            promoteForegroundBaseNotification("Transport open (${mode.uppercase()}) — awaiting auth")
         }
 
         override fun onClose(conn: org.java_websocket.WebSocket?, code: Int, reason: String?, remote: Boolean) {
@@ -833,7 +856,7 @@ class BridgeServerService : Service() {
         }
 
         override fun onMessage(conn: org.java_websocket.WebSocket, message: String) {
-            scope.launch { handleInboundJson(message, viaRemote = false) }
+            controlScope.launch { handleInboundJson(message, viaRemote = false) }
         }
 
         override fun onError(conn: org.java_websocket.WebSocket?, ex: Exception?) {}

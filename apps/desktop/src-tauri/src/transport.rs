@@ -1,10 +1,17 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tauri::{ipc::Channel, ipc::InvokeResponseBody, AppHandle, Emitter};
+use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, Mutex};
-use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async, accept_hdr_async, connect_async,
+    tungstenite::{
+        handshake::server::{ErrorResponse, Request, Response},
+        http::StatusCode,
+        Message,
+    },
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,10 +45,17 @@ pub struct TransportStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoStreamEndpoint {
+    pub url: String,
+}
+
 pub struct TransportManager {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     pairing_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
-    video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    video_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    video_endpoint: Arc<Mutex<Option<VideoStreamEndpoint>>>,
     status: Arc<Mutex<TransportStatus>>,
     discovered_lan: Arc<Mutex<Vec<DiscoveredLanDevice>>>,
 }
@@ -51,7 +65,8 @@ impl TransportManager {
         Self {
             tx: Arc::new(Mutex::new(None)),
             pairing_tx: Arc::new(Mutex::new(None)),
-            video_channel: Arc::new(Mutex::new(None)),
+            video_tx: Arc::new(Mutex::new(None)),
+            video_endpoint: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(TransportStatus {
                 connected: false,
                 mode: "disconnected".to_string(),
@@ -62,8 +77,64 @@ impl TransportManager {
         }
     }
 
-    pub async fn set_video_channel(&self, channel: Channel<InvokeResponseBody>) {
-        *self.video_channel.lock().await = Some(channel);
+    pub async fn get_video_endpoint(&self) -> Result<VideoStreamEndpoint, String> {
+        self.video_endpoint
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Local video relay server not initialized".to_string())
+    }
+
+    pub fn start_local_video_server(&self) {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let video_tx_ref = Arc::clone(&self.video_tx);
+        let endpoint_ref = Arc::clone(&self.video_endpoint);
+        tauri::async_runtime::spawn(async move {
+            let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+                eprintln!("[BridgeOS:video] Failed to bind loopback video WebSocket");
+                return;
+            };
+            let Ok(local_addr) = listener.local_addr() else {
+                return;
+            };
+            let url = format!("ws://127.0.0.1:{}/?token={}", local_addr.port(), token);
+            *endpoint_ref.lock().await = Some(VideoStreamEndpoint { url });
+
+            while let Ok((stream, _)) = listener.accept().await {
+                let expected_query = format!("token={token}");
+                let vtx_ref = Arc::clone(&video_tx_ref);
+                tauri::async_runtime::spawn(async move {
+                    let ws_res = accept_hdr_async(stream, |req: &Request, res: Response| {
+                        let query_ok = req
+                            .uri()
+                            .query()
+                            .map(|q| q.split('&').any(|kv| kv == expected_query))
+                            .unwrap_or(false);
+                        if query_ok {
+                            Ok(res)
+                        } else {
+                            let mut err = ErrorResponse::new(Some("Unauthorized".to_string()));
+                            *err.status_mut() = StatusCode::UNAUTHORIZED;
+                            Err(err)
+                        }
+                    })
+                    .await;
+
+                    if let Ok(ws) = ws_res {
+                        let (mut write, _read) = ws.split();
+                        // Bounded 4-frame queue: prevents latency accumulation if WebKit slows down
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+                        *vtx_ref.lock().await = Some(tx);
+                        while let Some(frame) = rx.recv().await {
+                            if write.send(Message::Binary(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        *vtx_ref.lock().await = None;
+                    }
+                });
+            }
+        });
     }
 
     pub fn list_adb_devices(adb_bin: &str) -> Result<Vec<AdbDeviceInfo>, String> {
@@ -206,7 +277,7 @@ impl TransportManager {
 
         let status_ref = Arc::clone(&self.status);
         let tx_ref = Arc::clone(&self.tx);
-        let video_ch_ref = Arc::clone(&self.video_channel);
+        let video_tx_ref = Arc::clone(&self.video_tx);
         let app_clone = app.clone();
 
         tauri::async_runtime::spawn(async move {
@@ -223,8 +294,9 @@ impl TransportManager {
                                 let _ = app_clone.emit("bridge://message", txt.to_string());
                             }
                             Some(Ok(Message::Binary(bin))) => {
-                                if let Some(ch) = video_ch_ref.lock().await.as_ref() {
-                                    let _ = ch.send(InvokeResponseBody::Raw(bin.to_vec()));
+                                if let Some(vtx) = video_tx_ref.lock().await.as_ref() {
+                                    // Non-blocking try_send so video backpressure never blocks :28183 control/input
+                                    let _ = vtx.try_send(bin.to_vec());
                                 }
                             }
                             Some(Ok(Message::Close(_))) | None => {
