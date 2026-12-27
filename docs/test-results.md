@@ -1,34 +1,44 @@
 # BridgeOS Test Results
 
-Recorded on **2026-12-26** using:
+Recorded on **2026-12-27** using:
 - **Mac**: Apple Silicon `arm64`, 16 GB RAM, macOS `27.2.1` (`26B131`), Rust `1.99.0`, Node `v24.21.0`, pnpm `12.9.1`, OpenJDK `17.0.21`, `scrcpy 5.2`.
 - **Android**: Redmi 10 Prime (`22011119TI`, `selene`), Android `13` (SDK `33`), MIUI `V14.0.8.0.TKUINXM`, `arm64-v8a`, serial `124c3bf00603` & wireless ADB.
 - **Cloudflare Production Worker**: `https://bridgeos-signaling.survevinit56.workers.dev` (Version `6fc3aa0a-d0e2-4df3-be76-f691f6b6822e`).
 
-## 1. Automated & CI Suites
+## 1. Automated, Cross-Platform & Secret Scan Suites (Post-Fix)
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| GitHub Actions CI (`main`) | Run `51975187778` | **PASS** (`typescript-and-worker`, `desktop-macos`, `android`, `secret-scan` all green) |
-| Shared Crypto & Protocol | `pnpm -r --filter './packages/*' test` | **PASS** (8/8 tests) |
-| Cloudflare Worker Unit & Live Production E2E | `pnpm --filter @bridgeos/worker test` + `node scripts/smoke-test.mjs --url https://bridgeos-signaling.survevinit56.workers.dev` | **PASS** (4/4 unit + live WSS E2E `LIVE_WORKER_WS_E2E_PASSED`) |
-| Desktop UI & Rust | `pnpm --filter @bridgeos/desktop test` + `cargo test` | **PASS** (3/3 Vitest + 1/1 Rust unit test) |
-| Android Unit Tests & Lint | `cd apps/android && ./gradlew testDebugUnitTest lintDebug` | **PASS** (5/5 JVM tests, 0 lint errors) |
+| Shared Crypto | `pnpm --filter @bridgeos/crypto test` | **PASS** (4/4 tests) |
+| Shared Protocol + Cross-Platform Vector Interop | `pnpm --filter @bridgeos/protocol test` | **PASS** (7/7 tests across `protocol.test.ts` & `cross_platform.test.ts`) |
+| Cloudflare Worker Unit Tests | `pnpm --filter @bridgeos/worker test` | **PASS** (4/4 tests) |
+| Desktop UI & Auth-State Unit Tests | `pnpm --filter @bridgeos/desktop test` | **PASS** (4/4 tests) |
+| Rust Canonical JSON & Identity Unit Tests | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | **PASS** (2/2 tests, incl. `rust_canonical_json_matches_cross_platform_vector`) |
+| Android JVM Unit Tests | `cd apps/android && ./gradlew testDebugUnitTest` | **PASS** (10/10 tests: 5 `CrossPlatformPairingTest` + 5 `ProtocolAndCryptoTest`) |
+| Android Lint & Release Build | `cd apps/android && ./gradlew lintDebug assembleDebug assembleRelease` | **PASS** (0 errors) |
+| Secret Scan | `gitleaks detect --source .` | **PASS** (0 leaks across 725.32 KB) |
 
-## 2. macOS Desktop Runtime & Crash Verification
+## 2. QR Pairing Root-Cause Findings & Protocol Interop Verification
 
-- **Root Cause of `22:04` / `22:10` `SIGABRT` (`objc_exception_rethrow` in `NSAppleEventManager`)**: `transport.rs` called `tokio::spawn` inside Tauri `.setup()`, panicking outside a Tokio reactor during `applicationDidFinishLaunching` and unwinding across `NSAppleEventManager`. Additionally, ad-hoc Keychain queries delayed startup with `CSSMERR_CSP_USER_CANCELED`.
-- **Verification (`./scripts/macos-smoke.sh`)**:
-  - Direct Terminal launch (`PID 80416`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - LaunchServices `open -n` (`PID 81557`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - Finder AppleEvent `osascript` (`PID 83040`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`, **0 new crash reports** in `~/Library/Logs/DiagnosticReports/`.
+- **Root Cause 1 (Android AOSP `org.json.JSONObject.quote()`)**: Escaped `/` as `\/` during canonical JSON construction, breaking ECDSA P-256 verification whenever `publicKeySpkiB64`, `ephemeralPubKeyB64`, `challengeNonce`, or `signalingUrl` contained `/`. Fixed via `CryptoUtils.jsonQuote()` and regression-tested with `/Users/vinit/Vinit/BridgeOS/packages/crypto/tests/cross_platform_vectors.json`.
+- **Root Cause 2 (Premature Connected State)**: Mac marked raw `:28183` WebSocket open as `Connected` without waiting for `auth.response`, while Android dropped untrusted `auth.challenge` silently instead of replying `DEVICE_NOT_REGISTERED`. Fixed via explicit `authState` gating and signed `auth.challenge` / `auth.response` / `auth.reject` handshake.
+- **Root Cause 3 (Pairing ACK & Sender Clobber)**: `:28184` listener overwrote `:28183` active sender and closed on disconnect, while Android closed `:28184` on `onOpen` without waiting for `pair.confirm`. Separated `pairing_tx` (`send_pairing_reply`) from `tx` and implemented `QrOfferValidator` + `sendPairingExchange` 5.5s `pair.confirm` await.
+- **Root Cause 4 (RFC1918 LAN IP Ordering)**: `generate_pairing_qr` now sorts `192.168.*` / `10.*` / `172.16-31.*` first so `192.168.0.100:28184` is advertised cleanly to Android.
 
-## 3. Real Hardware Verification (Redmi 10 Prime)
+## 3. macOS Desktop Runtime & Crash Verification
+
+- **Build & Sign**: `pnpm --filter @bridgeos/desktop tauri build --bundles app,dmg` produced `BridgeOS.app` (`13.08 MiB`) and `BridgeOS_1.0.0_aarch64.dmg` (`3.84 MiB`), ad-hoc signed.
+- **Startup Verification (`./scripts/macos-smoke.sh`)**:
+  - Direct Terminal launch (`PID 54323`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - LaunchServices `open -n` (`PID 55592`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - Finder AppleEvent `osascript` (`PID 57092`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`, **0 new crash reports** in `~/Library/Logs/DiagnosticReports/`.
+
+## 4. Real Hardware Verification (Redmi 10 Prime `124c3bf00603` + MacBook Air)
 
 | Check | Result |
 | --- | --- |
-| Android APK Install & Foreground Service | **PASS** — `dev.bridgeos.app` installed, `BridgeServerService` foreground (`id=1001`) active. |
-| Android Instrumentation Suite (`connectedDebugAndroidTest`) | **PASS** — 4/4 tests passed (`androidKeystoreIdentitySignsAndVerifiesOnDevice`, `createsSignedProtocolEnvelopeWithKeystore`, `storageProviderListsRootDirectorySafely`, `probesCellularCallAudioSupportHonestlyOnRealHardware`). |
-| Live Ports & LAN Discovery | **PASS** — UDP `:28185` beacon from `192.168.0.100`, USB `:28183` WS, and LAN `:28183` WS all verified. |
-| `scrcpy 5.2` Coexistence on `:28183` | **PASS** — Video+audio captured at `93.9 MB/s` over wireless ADB with zero port conflicts. |
-| Live Paired End-to-End UI + Mobile-Data WebRTC | **PENDING USER INTERACTION** — Awaiting QR scan + Android runtime permissions on the running apps. |
+| Android APK Install & Foreground Service | **PASS** — Updated `app-debug.apk` installed via ADB (`Success`), `BridgeServerService` active, listening on `*:28183` (`192.168.0.101`). |
+| Android Instrumentation Suite (`connectedDebugAndroidTest`) | **PASS** — 4/4 tests passed on `22011119TI - 13`. |
+| UDP `:28185` LAN Discovery Broadcast | **PASS** — Mac received live packet from `192.168.0.101:53012` for `Xiaomi 22011119TI` (`A1:8D:7F:8F:F8:82:E7:0A:67:CA:47:F4:A7:A0:5F:2E`). |
+| USB `auth.challenge` -> Signed `auth.reject` (`DEVICE_NOT_REGISTERED`) | **PASS** — Tested over USB `adb forward tcp:28183 tcp:28183`; Redmi 10 Prime logged `[AUTH:probe001] DEVICE_NOT_REGISTERED` and returned valid Keystore-signed `auth.reject` (`ANDROID_AUTH_REJECT_SIG_VALID: true`). |
+| Live Physical QR Camera Scan + USB Pairing Approval + Mobile-Data WebRTC | **PENDING USER PHYSICAL INTERACTION** — Both rebuilt apps are open and ready for physical scan & permission grants. |

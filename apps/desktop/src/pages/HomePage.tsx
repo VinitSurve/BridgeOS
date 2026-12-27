@@ -22,12 +22,16 @@ import type {
   AdbDeviceInfo,
   DiscoveredLanDevice,
   PairingQrOffer,
+  SessionAuthState,
 } from "../services/bridgeClient";
 
 interface HomePageProps {
   identity: DeviceIdentity | null;
   telemetry: DeviceTelemetry | null;
   transportMode: TransportMode;
+  authState: SessionAuthState;
+  authFailureCode?: string;
+  activePeerId?: string;
   transportEndpoint?: string;
   transportError?: string;
   adbDevices: AdbDeviceInfo[];
@@ -38,6 +42,7 @@ interface HomePageProps {
   signalingUrl: string;
   onRefreshDiscovery: () => void;
   onGenerateQr: () => void;
+  onSendUsbPairOffer: () => void;
   onConnectUsb: (serial: string) => void;
   onConnectLan: (host: string, port: number) => void;
   onConnectRemote: (deviceId: string) => void;
@@ -48,6 +53,9 @@ export function HomePage({
   identity,
   telemetry,
   transportMode,
+  authState,
+  authFailureCode,
+  activePeerId,
   transportEndpoint,
   transportError,
   adbDevices,
@@ -58,21 +66,28 @@ export function HomePage({
   signalingUrl,
   onRefreshDiscovery,
   onGenerateQr,
+  onSendUsbPairOffer,
   onConnectUsb,
   onConnectLan,
   onConnectRemote,
   onDisconnect,
 }: HomePageProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [qrCopied, setQrCopied] = useState<boolean>(false);
   const [manualHost, setManualHost] = useState<string>("");
   const [manualPort, setManualPort] = useState<string>("28183");
 
   useEffect(() => {
     if (!pairingOffer) {
       setQrDataUrl("");
+      setQrCopied(false);
       return;
     }
-    QRCode.toDataURL(JSON.stringify(pairingOffer), { width: 210, margin: 1 })
+    QRCode.toDataURL(JSON.stringify(pairingOffer), {
+      width: 360,
+      margin: 2,
+      errorCorrectionLevel: "M",
+    })
       .then(setQrDataUrl)
       .catch(() => setQrDataUrl(""));
   }, [pairingOffer]);
@@ -81,6 +96,11 @@ export function HomePage({
     telemetry && telemetry.storageTotalBytes > 0
       ? Math.round((telemetry.storageUsedBytes / telemetry.storageTotalBytes) * 100)
       : 0;
+
+  const activePeer =
+    pairedDevices.find((d) => !d.revoked && d.deviceId === activePeerId) ??
+    pairedDevices.find((d) => !d.revoked);
+  const isAuthenticated = transportMode !== "disconnected" && authState === "authenticated";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -91,12 +111,16 @@ export function HomePage({
               <Smartphone size={20} color="var(--accent)" />
               <div>
                 <div style={{ fontWeight: 600, fontSize: 15 }}>
-                  {pairedDevices.find((d) => !d.revoked)?.deviceName ?? "No Paired Phone Connected"}
+                  {activePeer?.deviceName ?? "No Paired Phone Connected"}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {transportMode === "disconnected"
                     ? "Connect via USB, Local Wi-Fi, or Remote Cloudflare WebRTC"
-                    : `Active via ${transportMode.toUpperCase()} ${transportEndpoint ? `(${transportEndpoint})` : ""}`}
+                    : isAuthenticated
+                      ? `Authenticated via ${transportMode.toUpperCase()} ${transportEndpoint ? `(${transportEndpoint})` : ""}`
+                      : authState === "authenticating"
+                        ? `Transport open (${transportMode.toUpperCase()}) · Verifying cryptographic identity...`
+                        : `Transport open (${transportMode.toUpperCase()}) · Not authenticated${authFailureCode ? ` (${authFailureCode})` : ""}`}
                 </div>
               </div>
             </div>
@@ -116,9 +140,23 @@ export function HomePage({
                 background: "rgba(239,68,68,0.12)",
                 color: "var(--red)",
                 fontSize: 12,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
               }}
             >
-              {transportError}
+              <span>{transportError}</span>
+              {transportMode !== "disconnected" && authFailureCode === "DEVICE_NOT_REGISTERED" && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ flexShrink: 0 }}
+                  onClick={onSendUsbPairOffer}
+                >
+                  Pair via USB
+                </button>
+              )}
             </div>
           )}
 
@@ -175,17 +213,44 @@ export function HomePage({
               <img
                 src={qrDataUrl}
                 alt="BridgeOS Pairing QR Code"
-                style={{ width: 150, height: 150, borderRadius: 10, background: "#fff", padding: 6 }}
+                style={{
+                  width: 240,
+                  height: 240,
+                  borderRadius: 10,
+                  background: "#fff",
+                  padding: 8,
+                  imageRendering: "pixelated",
+                  flexShrink: 0,
+                }}
               />
               <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                <div><strong>1.</strong> Open BridgeOS on Android → <em>Pair Mac</em>.</div>
+                <div><strong>1.</strong> Open BridgeOS on Android → <em>Scan Mac QR</em>.</div>
                 <div><strong>2.</strong> Scan this signed ECDSA P-256 QR offer.</div>
                 <div><strong>3.</strong> Verify key fingerprint:</div>
                 <div className="mono" style={{ fontSize: 11, marginTop: 4, color: "var(--accent)" }}>
                   {identity?.fingerprint ?? "—"}
                 </div>
                 <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                  Endpoints: {pairingOffer.lanEndpoints.map((e) => `${e.host}:${e.port}`).join(", ") || "USB only"}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                   Expires {new Date(pairingOffer.expiresAt).toLocaleTimeString()}
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(JSON.stringify(pairingOffer)).then(() => setQrCopied(true));
+                    }}
+                  >
+                    {qrCopied ? "Copied QR JSON ✓" : "Copy QR JSON"}
+                  </button>
+                  {transportMode !== "disconnected" && (
+                    <button type="button" className="btn btn-primary" onClick={onSendUsbPairOffer}>
+                      Send to Phone
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

@@ -12,7 +12,7 @@ fi
 pkill -f bridgeos-desktop 2>/dev/null || true
 sleep 1
 
-BEFORE_CRASH_COUNT=$(ls -1 "$HOME/Library/Logs/DiagnosticReports/"*bridgeos* 2>/dev/null | wc -l | tr -d ' ')
+BEFORE_CRASH_COUNT=$( (ls -1 "$HOME/Library/Logs/DiagnosticReports/"*bridgeos* 2>/dev/null || true) | wc -l | tr -d ' ')
 
 echo "==> 1. Direct Terminal startup check..."
 "$BIN" >/tmp/bridgeos_smoke_1.log 2>&1 &
@@ -39,7 +39,7 @@ PID3=$(pgrep -n -f bridgeos-desktop)
 ps -p "$PID3" -o pid,state,comm
 lsof -nP -p "$PID3" | grep -E "28184|28185"
 
-AFTER_CRASH_COUNT=$(ls -1 "$HOME/Library/Logs/DiagnosticReports/"*bridgeos* 2>/dev/null | wc -l | tr -d ' ')
+AFTER_CRASH_COUNT=$( (ls -1 "$HOME/Library/Logs/DiagnosticReports/"*bridgeos* 2>/dev/null || true) | wc -l | tr -d ' ')
 if [ "$AFTER_CRASH_COUNT" -gt "$BEFORE_CRASH_COUNT" ]; then
   echo "ERROR: New crash report detected ($BEFORE_CRASH_COUNT -> $AFTER_CRASH_COUNT)"
   exit 1

@@ -3,6 +3,7 @@ import {
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SIGNALING_URL,
   computeSignalingRoomId,
+  isAuthenticatedSession,
   sanitizeRemotePath,
   sha256Hex,
 } from "../src/services/bridgeClient";
@@ -29,5 +30,16 @@ describe("@bridgeos/desktop", () => {
       normalized: "/Download/report.pdf",
     });
     expect(await sha256Hex("BridgeOS-File")).toHaveLength(64);
+  });
+
+  it("never treats unauthenticated or failed USB/LAN transports as connected", () => {
+    expect(isAuthenticatedSession("usb", "unauthenticated")).toBe(false);
+    expect(isAuthenticatedSession("usb", "authenticating")).toBe(false);
+    expect(isAuthenticatedSession("usb", "error")).toBe(false);
+    expect(isAuthenticatedSession("lan", "error")).toBe(false);
+    expect(isAuthenticatedSession("disconnected", "authenticated")).toBe(false);
+    expect(isAuthenticatedSession("usb", "authenticated")).toBe(true);
+    expect(isAuthenticatedSession("lan", "authenticated")).toBe(true);
+    expect(isAuthenticatedSession("webrtc_direct", "authenticated")).toBe(true);
   });
 });

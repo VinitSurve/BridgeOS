@@ -73,6 +73,15 @@ export interface PairingQrOffer {
   signatureB64: string;
 }
 
+export type SessionAuthState = "unauthenticated" | "authenticating" | "authenticated" | "error";
+
+export function isAuthenticatedSession(
+  transportMode: TransportMode,
+  authState: SessionAuthState,
+): boolean {
+  return transportMode !== "disconnected" && authState === "authenticated";
+}
+
 export interface BridgeSettings {
   signalingUrl: string;
   customTurnUrls: string;
@@ -467,6 +476,8 @@ export const desktopApi = {
   getDefaultDownloadsDir: () => tauriInvoke<string>("get_default_downloads_dir"),
   sendTransportMessage: (messageJson: string) =>
     tauriInvoke<void>("send_transport_message", { messageJson }),
+  sendPairingReply: (messageJson: string) =>
+    tauriInvoke<void>("send_pairing_reply", { messageJson }),
 };
 
 export async function createSignedProtocolString(params: {

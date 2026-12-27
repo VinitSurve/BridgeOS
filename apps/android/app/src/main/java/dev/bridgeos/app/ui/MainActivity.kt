@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -151,10 +152,12 @@ fun BridgeAndroidApp(
 ) {
     val runtimeState by service?.state?.collectAsState()
         ?: remember { mutableStateOf(BridgeRuntimeState()) }
+    val pendingUsbOffer by service?.pendingUsbPairOffer?.collectAsState()
+        ?: remember { mutableStateOf(null) }
     val crypto = remember(activity) { CryptoManager(activity) }
     var identity by remember { mutableStateOf<dev.bridgeos.app.crypto.AndroidDeviceIdentity?>(null) }
     var pairedMacs by remember { mutableStateOf<List<dev.bridgeos.app.crypto.PairedMacRecord>>(emptyList()) }
-    LaunchedEffect(crypto) {
+    LaunchedEffect(crypto, runtimeState.connectedMacName, runtimeState.authState) {
         val loaded = withContext(Dispatchers.IO) {
             crypto.getOrCreateIdentity() to crypto.listPairedMacs()
         }
@@ -174,6 +177,25 @@ fun BridgeAndroidApp(
                     if (ok) pairedMacs = crypto.listPairedMacs()
                 }
             }
+        }
+    }
+
+    val launchQrScan = {
+        val opts = ScanOptions().apply {
+            setPrompt("Scan BridgeOS QR on your Mac")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchQrScan()
+        } else {
+            pairingFeedback = "Camera permission is required to scan the Mac QR code."
         }
     }
 
@@ -202,7 +224,16 @@ fun BridgeAndroidApp(
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Connection & Device Identity", fontWeight = FontWeight.SemiBold)
-                Text("Status: ${runtimeState.activeTransport.uppercase()} — ${runtimeState.lastStatusNote}")
+                Text("Transport: ${runtimeState.activeTransport.uppercase()} · Auth: ${runtimeState.authState.uppercase()}")
+                Text(runtimeState.lastStatusNote, style = MaterialTheme.typography.bodySmall)
+                if (runtimeState.lastFailureCode != null) {
+                    Text(
+                        "Error Code: ${runtimeState.lastFailureCode}",
+                        color = Color(0xFFDC2626),
+                        fontWeight = FontWeight.Medium,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Text("LAN IP: ${runtimeState.lanIp ?: "Unavailable"} · WS Port: ${BridgeServerService.WS_PORT}")
                 Text(
                     "Fingerprint: ${identity?.fingerprint ?: "Loading..."}",
@@ -212,12 +243,11 @@ fun BridgeAndroidApp(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            val opts = ScanOptions().apply {
-                                setPrompt("Scan BridgeOS QR on your Mac")
-                                setBeepEnabled(false)
-                                setOrientationLocked(true)
+                            if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                launchQrScan()
+                            } else {
+                                cameraPermLauncher.launch(Manifest.permission.CAMERA)
                             }
-                            qrLauncher.launch(opts)
                         },
                     ) {
                         Text("Scan Mac QR")
@@ -230,7 +260,45 @@ fun BridgeAndroidApp(
                     }
                 }
                 if (pairingFeedback.isNotEmpty()) {
-                    Text(pairingFeedback, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        pairingFeedback,
+                        color = if (pairingFeedback.contains("Paired with")) MaterialTheme.colorScheme.primary else Color(0xFFDC2626),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+
+        pendingUsbOffer?.let { offer ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Incoming USB/LAN Pairing Request [${offer.correlationId}]", fontWeight = FontWeight.Bold)
+                    Text("${offer.macName} (${offer.model})")
+                    Text(
+                        "Fingerprint: ${offer.fingerprint}",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                service?.approvePendingUsbPairing { ok, msg ->
+                                    activity.runOnUiThread {
+                                        pairingFeedback = msg
+                                        if (ok) pairedMacs = crypto.listPairedMacs()
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("Approve & Pair")
+                        }
+                        OutlinedButton(onClick = { service?.rejectPendingUsbPairing() }) {
+                            Text("Reject")
+                        }
+                    }
                 }
             }
         }

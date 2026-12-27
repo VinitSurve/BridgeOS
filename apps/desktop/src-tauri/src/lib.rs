@@ -112,11 +112,42 @@ async fn generate_pairing_qr(
     let expires_at = chrono::Utc::now().timestamp_millis() + 5 * 60 * 1000;
 
     let mut lan_endpoints = Vec::new();
-    if let Ok(ip) = local_ip_address::local_ip() {
-        lan_endpoints.push(LanEndpoint {
-            host: ip.to_string(),
-            port: 28184,
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        let mut ipv4s: Vec<std::net::Ipv4Addr> = ifaces
+            .into_iter()
+            .filter_map(|(_name, ip)| match ip {
+                std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
+                _ => None,
+            })
+            .collect();
+        // Prioritize RFC1918 LAN addresses (192.168.*, 10.*, 172.16-31.*)
+        ipv4s.sort_by_key(|ip| {
+            let oct = ip.octets();
+            if oct[0] == 192 && oct[1] == 168 {
+                0
+            } else if oct[0] == 10 {
+                1
+            } else if oct[0] == 172 && (16..=31).contains(&oct[1]) {
+                2
+            } else {
+                3
+            }
         });
+        ipv4s.dedup();
+        for v4 in ipv4s.into_iter().take(4) {
+            lan_endpoints.push(LanEndpoint {
+                host: v4.to_string(),
+                port: 28184,
+            });
+        }
+    }
+    if lan_endpoints.is_empty() {
+        if let Ok(ip) = local_ip_address::local_ip() {
+            lan_endpoints.push(LanEndpoint {
+                host: ip.to_string(),
+                port: 28184,
+            });
+        }
     }
 
     let sig_map = serde_json::json!({
@@ -180,11 +211,11 @@ async fn connect_usb_bridge(
     state.identity_mgr.lock().await.append_audit(AuditLogEntry {
         id: Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now().timestamp_millis(),
-        event_type: "session_authenticated".to_string(),
+        event_type: "transport_connected".to_string(),
         device_id: Some(serial),
         transport: Some("usb".to_string()),
-        outcome: "allow".to_string(),
-        summary: "Connected over local ADB USB forward tunnel".to_string(),
+        outcome: "info".to_string(),
+        summary: "Opened local ADB USB forward tunnel (awaiting auth handshake)".to_string(),
     });
     Ok(status)
 }
@@ -200,11 +231,11 @@ async fn connect_lan_bridge(
     state.identity_mgr.lock().await.append_audit(AuditLogEntry {
         id: Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now().timestamp_millis(),
-        event_type: "session_authenticated".to_string(),
+        event_type: "transport_connected".to_string(),
         device_id: None,
         transport: Some("lan".to_string()),
-        outcome: "allow".to_string(),
-        summary: format!("Connected over LAN WebSocket {host}:{port}"),
+        outcome: "info".to_string(),
+        summary: format!("Opened LAN WebSocket {host}:{port} (awaiting auth handshake)"),
     });
     Ok(status)
 }
@@ -242,6 +273,14 @@ async fn send_transport_message(
     message_json: String,
 ) -> Result<(), String> {
     state.transport_mgr.send_message(message_json).await
+}
+
+#[tauri::command]
+async fn send_pairing_reply(
+    state: State<'_, AppState>,
+    message_json: String,
+) -> Result<(), String> {
+    state.transport_mgr.send_pairing_reply(message_json).await
 }
 
 #[tauri::command]
@@ -387,6 +426,36 @@ fn get_default_downloads_dir() -> String {
         .to_string()
 }
 
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn rust_canonical_json_matches_cross_platform_vector() {
+        let vector_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packages/crypto/tests/cross_platform_vectors.json");
+        let raw = std::fs::read_to_string(vector_path).expect("read cross_platform_vectors.json");
+        let vec_json: serde_json::Value = serde_json::from_str(&raw).expect("parse vector");
+
+        let qr = vec_json.get("qrOffer").expect("qrOffer");
+        let subset = serde_json::json!({
+            "v": qr["v"],
+            "deviceId": qr["deviceId"],
+            "deviceName": qr["deviceName"],
+            "platform": qr["platform"],
+            "publicKeySpkiB64": qr["publicKeySpkiB64"],
+            "ephemeralPubKeyB64": qr["ephemeralPubKeyB64"],
+            "challengeNonce": qr["challengeNonce"],
+            "expiresAt": qr["expiresAt"],
+            "lanEndpoints": qr["lanEndpoints"],
+            "signalingUrl": qr["signalingUrl"],
+        });
+        let rebuilt = canonical_json_value(&subset);
+        assert_eq!(rebuilt, vec_json["offerCanonicalJson"].as_str().unwrap());
+        assert!(!rebuilt.contains("\\/"));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
@@ -431,6 +500,7 @@ pub fn run() {
             emergency_disconnect,
             get_transport_status,
             send_transport_message,
+            send_pairing_reply,
             list_discovered_lan,
             list_paired_devices,
             upsert_paired_device,

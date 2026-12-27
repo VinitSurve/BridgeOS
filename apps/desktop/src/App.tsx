@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ReplayGuard, verifySignature } from "@bridgeos/crypto";
+import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
   MAX_FILE_CHUNK_BYTES,
+  PROTOCOL_VERSION,
   type RemoteInputEvent,
   verifyAndDecodeEnvelope,
 } from "@bridgeos/protocol";
@@ -41,9 +42,11 @@ import {
   type PairingQrOffer,
   RemoteWebRtcController,
   type ScrcpyStatus,
+  type SessionAuthState,
   computeSignalingRoomId,
   createSignedProtocolString,
   desktopApi,
+  isAuthenticatedSession,
   isTauriRuntime,
   sanitizeRemotePath,
   sha256Hex,
@@ -72,6 +75,8 @@ export function App() {
   const [pairingOffer, setPairingOffer] = useState<PairingQrOffer | null>(null);
 
   const [transportMode, setTransportMode] = useState<TransportMode>("disconnected");
+  const [authState, setAuthState] = useState<SessionAuthState>("unauthenticated");
+  const [authFailureCode, setAuthFailureCode] = useState<string | undefined>();
   const [transportEndpoint, setTransportEndpoint] = useState<string | undefined>();
   const [transportError, setTransportError] = useState<string | undefined>();
   const [activePeerId, setActivePeerId] = useState<string | undefined>();
@@ -104,6 +109,9 @@ export function App() {
   const pairedRef = useRef<PairedDeviceRecord[]>([]);
   const identityRef = useRef<DeviceIdentity | null>(null);
   const settingsRef = useRef<BridgeSettings>(settings);
+  const authStateRef = useRef<SessionAuthState>("unauthenticated");
+  const transportModeRef = useRef<TransportMode>("disconnected");
+  const adbDevicesRef = useRef<AdbDeviceInfo[]>([]);
   const transferFlagsRef = useRef<Map<string, "active" | "paused" | "cancelled">>(new Map());
   const lastTargetRef = useRef<{ mode: "usb"; serial: string } | { mode: "lan"; host: string; port: number } | null>(null);
   const manualDisconnectRef = useRef<boolean>(false);
@@ -116,6 +124,18 @@ export function App() {
   useEffect(() => {
     identityRef.current = identity;
   }, [identity]);
+
+  useEffect(() => {
+    authStateRef.current = authState;
+  }, [authState]);
+
+  useEffect(() => {
+    transportModeRef.current = transportMode;
+  }, [transportMode]);
+
+  useEffect(() => {
+    adbDevicesRef.current = adbDevices;
+  }, [adbDevices]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -194,6 +214,13 @@ export function App() {
       const peerModel = String(parsed.payload.model ?? "Android");
       const peerOs = String(parsed.payload.osVersion ?? "Android");
       const peerFp = String(parsed.payload.fingerprint ?? "");
+      const corrId = String(parsed.payload.correlationId ?? "").slice(0, 16);
+      const peerLanIp =
+        typeof parsed.payload.lanIp === "string" && parsed.payload.lanIp
+          ? parsed.payload.lanIp
+          : undefined;
+      const peerWsPort =
+        typeof parsed.payload.wsPort === "number" ? parsed.payload.wsPort : 28183;
       if (!peerPub || !senderId || revokedIds.has(senderId)) return;
 
       const check = await verifyAndDecodeEnvelope({
@@ -203,7 +230,9 @@ export function App() {
         revokedDeviceIds: revokedIds,
       });
       if (!check.ok) {
-        setTransportError(`Pairing rejected: ${check.reason}`);
+        setAuthState("error");
+        setAuthFailureCode("AUTHENTICATION_FAILED");
+        setTransportError(`AUTHENTICATION_FAILED: Pairing rejected (${check.reason})`);
         return;
       }
 
@@ -218,18 +247,72 @@ export function App() {
         pairedAt: Date.now(),
         lastSeenAt: Date.now(),
         revoked: false,
+        ...(peerLanIp ? { lastKnownLanHost: peerLanIp, lastKnownLanPort: peerWsPort } : {}),
       };
       await desktopApi.upsertPairedDevice(record);
+      pairedRef.current = [record, ...pairedRef.current.filter((d) => d.deviceId !== senderId)];
       setActivePeerId(senderId);
       setPairingOffer(null);
+      setAuthFailureCode(undefined);
+      setTransportError(undefined);
       await refreshLocalState();
+
       const confirmJson = await createSignedProtocolString({
         type: "pair.confirm",
         senderId: identityRef.current?.deviceId ?? "mac",
         targetId: senderId,
-        payload: { accepted: true },
+        payload: { accepted: true, correlationId: corrId },
       });
-      await desktopApi.sendTransportMessage(confirmJson).catch(() => {});
+      await desktopApi.sendPairingReply(confirmJson).catch(() => {});
+      rtcRef.current?.sendDataChannel(confirmJson);
+
+      if (transportModeRef.current !== "disconnected") {
+        setAuthState("authenticating");
+      } else if (isTauriRuntime()) {
+        const readyUsb = adbDevicesRef.current.find((d) => d.state === "device");
+        if (readyUsb) {
+          manualDisconnectRef.current = false;
+          lastTargetRef.current = { mode: "usb", serial: readyUsb.serial };
+          await desktopApi.connectUsbBridge(readyUsb.serial).catch((err) => {
+            setTransportError(String(err));
+          });
+        } else if (peerLanIp) {
+          manualDisconnectRef.current = false;
+          lastTargetRef.current = { mode: "lan", host: peerLanIp, port: peerWsPort };
+          await desktopApi.connectLanBridge(peerLanIp, peerWsPort).catch((err) => {
+            setTransportError(String(err));
+          });
+        }
+      }
+      return;
+    }
+
+    // Allow signed auth.reject even when Mac isn't yet registered on Android
+    if (parsed.type === "auth.reject" && parsed.payload) {
+      const peerPub = String(parsed.payload.publicKeySpkiB64 ?? paired?.publicKeySpkiB64 ?? "");
+      if (peerPub) {
+        const sigCheck = await verifyAndDecodeEnvelope({
+          rawJson,
+          senderPublicKeySpkiB64: peerPub,
+          replayGuard: replayGuardRef.current,
+          revokedDeviceIds: revokedIds,
+        });
+        if (!sigCheck.ok) return;
+      }
+      const code = String(parsed.payload.code ?? "AUTHENTICATION_FAILED");
+      const msg = String(parsed.payload.message ?? "Android rejected authentication");
+      setAuthState("error");
+      setAuthFailureCode(code);
+      setTransportError(`${code}: ${msg}`);
+      await desktopApi
+        .appendAuditLog({
+          eventType: code === "DEVICE_NOT_REGISTERED" ? "pairing_failed" : "session_rejected",
+          ...(senderId ? { deviceId: senderId } : {}),
+          outcome: "deny",
+          summary: `${code}: ${msg}`,
+        })
+        .catch(() => {});
+      await refreshLocalState();
       return;
     }
 
@@ -259,6 +342,36 @@ export function App() {
     const { type, payload } = verified.envelope;
 
     switch (type) {
+      case "auth.response": {
+        if (payload.authenticated !== true) {
+          setAuthState("error");
+          setAuthFailureCode("AUTHENTICATION_FAILED");
+          setTransportError("AUTHENTICATION_FAILED: Peer denied session authentication.");
+          break;
+        }
+        setAuthState("authenticated");
+        setAuthFailureCode(undefined);
+        setTransportError(undefined);
+        await desktopApi
+          .appendAuditLog({
+            eventType: "session_authenticated",
+            deviceId: senderId,
+            transport: transportModeRef.current,
+            outcome: "allow",
+            summary: `Mutual ECDSA authentication succeeded with ${paired.deviceName}`,
+          })
+          .catch(() => {});
+        await refreshLocalState();
+        await Promise.allSettled([
+          sendMessage("files.list_req", { path: "/" }),
+          sendMessage("notifications.snapshot", { request: true }),
+          sendMessage("media.gallery_req", { limit: 60 }),
+          sendMessage("contacts.list_req", {}),
+          sendMessage("calls.logs_req", {}),
+          sendMessage("sms.threads_req", {}),
+        ]);
+        break;
+      }
       case "device.telemetry":
         setTelemetry({
           ...(payload as unknown as DeviceTelemetry),
@@ -468,9 +581,19 @@ export function App() {
         endpoint?: string;
         lastError?: string;
       }>("bridge://transport-status", (e) => {
-        setTransportMode(e.payload.connected ? e.payload.mode : "disconnected");
-        setTransportEndpoint(e.payload.endpoint);
-        setTransportError(e.payload.lastError);
+        if (e.payload.connected) {
+          setTransportMode(e.payload.mode);
+          setTransportEndpoint(e.payload.endpoint);
+          setTransportError(e.payload.lastError);
+          setAuthFailureCode(undefined);
+          setAuthState("authenticating");
+        } else {
+          setTransportMode("disconnected");
+          setAuthState("unauthenticated");
+          setActivePeerId(undefined);
+          setTransportEndpoint(e.payload.endpoint);
+          setTransportError(e.payload.lastError);
+        }
       });
       unlistenLan = await listen<DiscoveredLanDevice>("bridge://lan-discovered", (e) => {
         setLanDevices((prev) => [
@@ -482,10 +605,12 @@ export function App() {
 
     const interval = setInterval(() => {
       desktopApi.getScrcpyStatus().then(setScrcpyStatus).catch(() => {});
+      desktopApi.listAdbDevices().then(setAdbDevices).catch(() => {});
+      desktopApi.listDiscoveredLan().then(setLanDevices).catch(() => {});
       if (rtcRef.current) {
         rtcRef.current.getStatsSummary().then(setRemoteDiagnostics).catch(() => {});
       }
-    }, 2000);
+    }, 3000);
 
     return () => {
       unlistenMsg?.();
@@ -495,14 +620,62 @@ export function App() {
     };
   }, [handleInboundRawMessage, refreshLocalState]);
 
-  // Periodic RTT ping & bounded auto-reconnect on unexpected drop
+  // Automatic mutual auth.challenge on transport open + 8s handshake timeout
+  useEffect(() => {
+    if (!isTauriRuntime() && transportMode !== "webrtc_direct" && transportMode !== "webrtc_turn") {
+      return;
+    }
+    if (transportMode === "disconnected" || authState !== "authenticating") {
+      return;
+    }
+    let cancelled = false;
+    const id = identityRef.current;
+    if (id) {
+      const corrId = crypto.randomUUID().slice(0, 8);
+      console.info(`[BridgeOS][AUTH:${corrId}] Sending auth.challenge over ${transportMode}`);
+      sendMessage("auth.challenge", {
+        correlationId: corrId,
+        nonce: randomNonceB64(18),
+        publicKeySpkiB64: id.publicKeySpkiB64,
+        deviceName: id.deviceName,
+        fingerprint: id.fingerprint,
+        protocolVersion: PROTOCOL_VERSION,
+      }).catch((err) => {
+        if (!cancelled) {
+          setAuthState("error");
+          setAuthFailureCode("WEBSOCKET_CONNECT_FAILED");
+          setTransportError(`WEBSOCKET_CONNECT_FAILED: Failed to send auth.challenge (${String(err)})`);
+        }
+      });
+    }
+
+    const timer = setTimeout(() => {
+      if (!cancelled && authStateRef.current === "authenticating") {
+        setAuthState("error");
+        setAuthFailureCode("HANDSHAKE_TIMEOUT");
+        setTransportError(
+          "HANDSHAKE_TIMEOUT: Transport connected, but Android did not respond to auth.challenge within 8s. Ensure BridgeOS is open/active on phone.",
+        );
+      }
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [authState, sendMessage, transportMode]);
+
+  // Periodic RTT ping (authenticated only) & bounded auto-reconnect on unexpected drop
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    if (transportMode !== "disconnected") {
+    if (isAuthenticatedSession(transportMode, authState)) {
       const pingTimer = setInterval(() => {
         sendMessage("session.ping", { sentAt: Date.now() }).catch(() => {});
       }, 10_000);
       return () => clearInterval(pingTimer);
+    }
+    if (transportMode !== "disconnected") {
+      return;
     }
 
     if (!settings.autoReconnect || manualDisconnectRef.current || !lastTargetRef.current) {
@@ -536,9 +709,9 @@ export function App() {
     };
   }, [sendMessage, settings.autoReconnect, transportMode]);
 
-  // Clipboard polling on Mac when sync enabled and connected
+  // Clipboard polling on Mac when sync enabled and authenticated
   useEffect(() => {
-    if (!isTauriRuntime() || transportMode === "disconnected" || !settings.clipboardSyncEnabled) {
+    if (!isTauriRuntime() || !isAuthenticatedSession(transportMode, authState) || !settings.clipboardSyncEnabled) {
       return;
     }
     const timer = setInterval(async () => {
@@ -560,7 +733,7 @@ export function App() {
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [sendMessage, settings.clipboardSyncEnabled, transportMode]);
+  }, [authState, sendMessage, settings.clipboardSyncEnabled, transportMode]);
 
   const handleEmergencyDisconnect = async () => {
     manualDisconnectRef.current = true;
@@ -572,6 +745,9 @@ export function App() {
       await desktopApi.emergencyDisconnect();
     }
     setTransportMode("disconnected");
+    setAuthState("unauthenticated");
+    setAuthFailureCode(undefined);
+    setActivePeerId(undefined);
     setTransportEndpoint(undefined);
     refreshLocalState();
   };
@@ -585,6 +761,8 @@ export function App() {
       onRemoteStream: setRemoteStream,
       onStateChange: (mode, error) => {
         setTransportMode(mode);
+        setAuthState(mode === "disconnected" ? "unauthenticated" : "authenticating");
+        setAuthFailureCode(undefined);
         setTransportError(error);
       },
       signFn: (canonical) => desktopApi.signCanonicalPayload(canonical),
@@ -759,7 +937,23 @@ export function App() {
     });
   };
 
-  const connected = transportMode !== "disconnected";
+  const connected = isAuthenticatedSession(transportMode, authState);
+
+  const handleSendUsbPairOffer = async () => {
+    try {
+      const offer = await desktopApi.generatePairingQr(settings.signalingUrl || undefined);
+      setPairingOffer(offer);
+      const corrId = crypto.randomUUID().slice(0, 8);
+      console.info(`[BridgeOS][PAIR:${corrId}] Sending signed pair.qr_offer over ${transportMode}`);
+      await sendMessage("pair.qr_offer", {
+        correlationId: corrId,
+        offer,
+      });
+      setTransportError("Sent pairing request to phone — tap 'Approve & Pair' on your Android screen.");
+    } catch (err) {
+      setTransportError(`USB_PAIR_SEND_FAILED: ${String(err)}`);
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -767,6 +961,7 @@ export function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         transportMode={transportMode}
+        authState={authState}
         unreadNotifications={notifications.length}
         activeTransfers={transfers.filter((t) => t.status === "active").length}
         onEmergencyDisconnect={handleEmergencyDisconnect}
@@ -795,7 +990,11 @@ export function App() {
               </span>
             )}
             <span className={`pill ${connected ? "ok" : "warn"}`}>
-              {connected ? `Connected · ${transportMode}` : "Not Connected"}
+              {connected
+                ? `Connected · ${transportMode}`
+                : transportMode !== "disconnected"
+                  ? `Transport Open (${transportMode}) · ${authFailureCode ?? authState}`
+                  : "Not Connected"}
             </span>
           </div>
         </header>
@@ -806,6 +1005,9 @@ export function App() {
               identity={identity}
               telemetry={telemetry}
               transportMode={transportMode}
+              authState={authState}
+              {...(authFailureCode ? { authFailureCode } : {})}
+              {...(activePeerId ? { activePeerId } : {})}
               {...(transportEndpoint ? { transportEndpoint } : {})}
               {...(transportError ? { transportError } : {})}
               adbDevices={adbDevices}
@@ -820,6 +1022,7 @@ export function App() {
                 setPairingOffer(offer);
                 refreshLocalState();
               }}
+              onSendUsbPairOffer={handleSendUsbPairOffer}
               onConnectUsb={async (serial) => {
                 try {
                   manualDisconnectRef.current = false;

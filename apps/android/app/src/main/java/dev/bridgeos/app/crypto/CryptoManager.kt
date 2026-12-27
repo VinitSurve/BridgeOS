@@ -44,6 +44,36 @@ data class PairedMacRecord(
 )
 
 object CryptoUtils {
+    /**
+     * Escapes strings identically to RFC 8785 / ECMAScript JSON.stringify / Rust serde_json.
+     * Note: Android AOSP org.json.JSONObject.quote() escapes '/' as '\/', which breaks
+     * cross-platform ECDSA canonical JSON signatures for Base64 keys and HTTPS URLs.
+     */
+    fun jsonQuote(value: String): String {
+        val sb = StringBuilder(value.length + 2)
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append("\\u%04x".format(ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
     fun canonicalJson(value: Any?): String {
         return when (value) {
             null, JSONObject.NULL -> "null"
@@ -51,7 +81,7 @@ object CryptoUtils {
                 val keys = value.keys().asSequence().toList().sorted()
                 val body = keys.mapNotNull { k ->
                     val v = value.opt(k)
-                    if (v == null) null else "${JSONObject.quote(k)}:${canonicalJson(v)}"
+                    if (v == null || v == JSONObject.NULL) null else "${jsonQuote(k)}:${canonicalJson(v)}"
                 }.joinToString(",")
                 "{$body}"
             }
@@ -59,9 +89,9 @@ object CryptoUtils {
                 val items = (0 until value.length()).map { idx -> canonicalJson(value.get(idx)) }
                 "[${items.joinToString(",")}]"
             }
-            is String -> JSONObject.quote(value)
+            is String -> jsonQuote(value)
             is Boolean, is Number -> value.toString()
-            else -> JSONObject.quote(value.toString())
+            else -> jsonQuote(value.toString())
         }
     }
 

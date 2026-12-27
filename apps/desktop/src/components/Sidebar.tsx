@@ -12,6 +12,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { TransportMode } from "@bridgeos/shared-types";
+import type { SessionAuthState } from "../services/bridgeClient";
 
 export type NavTab =
   | "home"
@@ -29,6 +30,7 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   transportMode: TransportMode;
+  authState: SessionAuthState;
   unreadNotifications: number;
   activeTransfers: number;
   onEmergencyDisconnect: () => void;
@@ -51,6 +53,7 @@ export function Sidebar({
   activeTab,
   onSelectTab,
   transportMode,
+  authState,
   unreadNotifications,
   activeTransfers,
   onEmergencyDisconnect,
@@ -90,25 +93,40 @@ export function Sidebar({
       </nav>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8 }}>
-        <div className={`pill ${transportMode === "disconnected" ? "warn" : "ok"}`}>
+        <div
+          className={`pill ${
+            transportMode !== "disconnected" && authState === "authenticated"
+              ? "ok"
+              : "warn"
+          }`}
+        >
           <span
             style={{
               width: 7,
               height: 7,
               borderRadius: "50%",
-              background: transportMode === "disconnected" ? "var(--amber)" : "var(--green)",
+              background:
+                transportMode !== "disconnected" && authState === "authenticated"
+                  ? "var(--green)"
+                  : authState === "error"
+                    ? "var(--red)"
+                    : "var(--amber)",
             }}
           />
           <span>
-            {transportMode === "usb"
-              ? "USB Tunnel"
-              : transportMode === "lan"
-                ? "Local Wi-Fi"
-                : transportMode === "webrtc_direct"
-                  ? "WebRTC Direct"
-                  : transportMode === "webrtc_turn"
-                    ? "WebRTC Relay"
-                    : "Disconnected"}
+            {transportMode === "disconnected"
+              ? "Disconnected"
+              : authState === "error"
+                ? "Auth Required / Error"
+                : authState !== "authenticated"
+                  ? "Authenticating..."
+                  : transportMode === "usb"
+                    ? "USB Tunnel · Auth"
+                    : transportMode === "lan"
+                      ? "Local Wi-Fi · Auth"
+                      : transportMode === "webrtc_direct"
+                        ? "WebRTC Direct · Auth"
+                        : "WebRTC Relay · Auth"}
           </span>
         </div>
 

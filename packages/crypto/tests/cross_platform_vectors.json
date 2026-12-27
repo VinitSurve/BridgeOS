@@ -1,0 +1,49 @@
+{
+  "macId": "mac-2ef9ee35-e6ab-46e0-b2fd-529399c99318",
+  "macPubSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdkRLH7HURvC8ULazlt6iguJQwVSSMVjdAjO7oznHqY/UoKK9oAcAjOT+wuGzVQ8omyTXQBZWz17UOA/5OIG7Fg==",
+  "macPrivPkcs8B64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg7rHAvKSLE2bbaMoJ8ffNMlOYAZNkCCbGr4Vuh3x9DQGhRANCAAR2REsfsdRG8LxQtrOW3qKC4lDBVJIxWN0CM7ujOcepj9Sgor2gBwCM5P7C4bNVDyibJNdAFlbPXtQ4D/k4gbsW",
+  "androidId": "android-df29e9d7-4b4a-4035-a33b-9a654a02d2e7",
+  "androidPubSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEffgXY7T7HjWJEc/BUYYvd8AyNCq95cLpQn+N833b7/v8Hcxdd+XwoQzicpE3unPGiBv95vE8Zfi2PlB7M9EBIQ==",
+  "androidPrivPkcs8B64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgkAYY75J9Lv/wi8+Hpg81LlZiU2g7K1hekzDGeRhSbYmhRANCAAR9+BdjtPseNYkRz8FRhi93wDI0Kr3lwulCf43zfdvv+/wdzF135fChDOJykTe6c8aIG/3m8Txl+LY+UHsz0QEh",
+  "expectedRoomId": "3e5d0880d0f2d4100c2fe406c8438f57",
+  "offerCanonicalJson": "{\"challengeNonce\":\"abc/def+1234567890==\",\"deviceId\":\"mac-2ef9ee35-e6ab-46e0-b2fd-529399c99318\",\"deviceName\":\"MacBook Air\",\"ephemeralPubKeyB64\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETn1/Ae0r/3+bv5bleetnjv/sgAvPVzPHOkTvt1PGHUO1Jsjl3naFYGVtlTeM10Cd+lszqYJees8wIlCVcjAteA==\",\"expiresAt\":4102444800000,\"lanEndpoints\":[{\"host\":\"192.168.0.100\",\"port\":28184}],\"platform\":\"macos\",\"publicKeySpkiB64\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdkRLH7HURvC8ULazlt6iguJQwVSSMVjdAjO7oznHqY/UoKK9oAcAjOT+wuGzVQ8omyTXQBZWz17UOA/5OIG7Fg==\",\"signalingUrl\":\"https://bridgeos-signaling.survevinit56.workers.dev\",\"v\":1}",
+  "qrOffer": {
+    "v": 1,
+    "deviceId": "mac-2ef9ee35-e6ab-46e0-b2fd-529399c99318",
+    "deviceName": "MacBook Air",
+    "platform": "macos",
+    "publicKeySpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdkRLH7HURvC8ULazlt6iguJQwVSSMVjdAjO7oznHqY/UoKK9oAcAjOT+wuGzVQ8omyTXQBZWz17UOA/5OIG7Fg==",
+    "ephemeralPubKeyB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETn1/Ae0r/3+bv5bleetnjv/sgAvPVzPHOkTvt1PGHUO1Jsjl3naFYGVtlTeM10Cd+lszqYJees8wIlCVcjAteA==",
+    "challengeNonce": "abc/def+1234567890==",
+    "expiresAt": 4102444800000,
+    "lanEndpoints": [
+      {
+        "host": "192.168.0.100",
+        "port": 28184
+      }
+    ],
+    "signalingUrl": "https://bridgeos-signaling.survevinit56.workers.dev",
+    "model": "Mac16,12",
+    "osVersion": "macOS 27.2.1",
+    "signatureB64": "/s6Sn100016LB2ZUpQ9wvoAlUZpfSpuK2Pe5T5O/Od5HR6Go3gbX2Znx/qqlk3y7gDUauyI6DeWWu6x/oJEcvg=="
+  },
+  "pairAcceptCanonicalJson": "{\"id\":\"msg/id+12345\",\"nonce\":\"nonce/with+slash123456\",\"payload\":{\"challengeNonce\":\"abc/def+1234567890==\",\"deviceName\":\"Xiaomi 22011119TI\",\"fingerprint\":\"54:BB:3D:92:82:41:55:BB:C4:35:6B:CC:2C:A1:BD:75\",\"model\":\"22011119TI\",\"osVersion\":\"Android 13\",\"publicKeySpkiB64\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEffgXY7T7HjWJEc/BUYYvd8AyNCq95cLpQn+N833b7/v8Hcxdd+XwoQzicpE3unPGiBv95vE8Zfi2PlB7M9EBIQ==\"},\"senderId\":\"android-df29e9d7-4b4a-4035-a33b-9a654a02d2e7\",\"targetId\":\"mac-2ef9ee35-e6ab-46e0-b2fd-529399c99318\",\"timestamp\":1798305000000,\"type\":\"pair.accept\",\"v\":1}",
+  "pairAcceptEnvelope": {
+    "v": 1,
+    "id": "msg/id+12345",
+    "type": "pair.accept",
+    "senderId": "android-df29e9d7-4b4a-4035-a33b-9a654a02d2e7",
+    "targetId": "mac-2ef9ee35-e6ab-46e0-b2fd-529399c99318",
+    "timestamp": 1798305000000,
+    "nonce": "nonce/with+slash123456",
+    "payload": {
+      "deviceName": "Xiaomi 22011119TI",
+      "model": "22011119TI",
+      "osVersion": "Android 13",
+      "publicKeySpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEffgXY7T7HjWJEc/BUYYvd8AyNCq95cLpQn+N833b7/v8Hcxdd+XwoQzicpE3unPGiBv95vE8Zfi2PlB7M9EBIQ==",
+      "fingerprint": "54:BB:3D:92:82:41:55:BB:C4:35:6B:CC:2C:A1:BD:75",
+      "challengeNonce": "abc/def+1234567890=="
+    },
+    "signatureB64": "nDjiOhJkrpSLjnN0MNXDKs3wPdTeUejieoY1tHWdPrMrY3Npz2ZdpkJykAPE3a3/3H5g9+BhLJiWwAjsxI13ow=="
+  }
+}

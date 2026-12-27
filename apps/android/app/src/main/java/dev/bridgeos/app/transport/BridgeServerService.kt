@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import dev.bridgeos.app.clipboard.ClipboardSyncManager
 import dev.bridgeos.app.comms.BridgeInCallService
@@ -32,8 +33,11 @@ import dev.bridgeos.app.notifications.BridgeNotificationListener
 import dev.bridgeos.app.protocol.PathSanitizer
 import dev.bridgeos.app.protocol.ProtocolCodec
 import dev.bridgeos.app.protocol.ProtocolConstants
+import dev.bridgeos.app.protocol.QrOfferValidator
+import dev.bridgeos.app.protocol.QrValidationResult
 import dev.bridgeos.app.storage.StorageMediaProvider
 import dev.bridgeos.app.ui.MainActivity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -56,20 +61,49 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class BridgeRuntimeState(
     val running: Boolean = false,
     val activeTransport: String = "disconnected",
+    val authState: String = "unauthenticated",
     val connectedMacName: String? = null,
     val lanIp: String? = null,
     val lastStatusNote: String = "Idle",
+    val lastFailureCode: String? = null,
+    val correlationId: String? = null,
     val cellularAudioNote: String = "Not tested yet",
 )
+
+data class PendingUsbPairOffer(
+    val correlationId: String,
+    val macId: String,
+    val macName: String,
+    val model: String,
+    val fingerprint: String,
+    val rawOfferJson: String,
+    val expiresAt: Long,
+)
+
+private data class PendingPairExpectation(
+    val expectedMacPubKeyB64: String,
+    val candidateRecord: PairedMacRecord,
+    val deferred: CompletableDeferred<Boolean>,
+)
+
+private sealed class PairingExchangeResult {
+    data object Confirmed : PairingExchangeResult()
+    data class ConnectFailed(val reason: String) : PairingExchangeResult()
+    data class AckTimeout(val reason: String) : PairingExchangeResult()
+    data class AckInvalid(val reason: String) : PairingExchangeResult()
+}
 
 class BridgeServerService : Service() {
 
     companion object {
+        private const val TAG = "BridgeOSService"
         const val CHANNEL_ID = "bridgeos_service"
         const val NOTIFICATION_ID = 1001
         const val WS_PORT = 28183
@@ -102,6 +136,11 @@ class BridgeServerService : Service() {
 
     private val _state = MutableStateFlow(BridgeRuntimeState())
     val state: StateFlow<BridgeRuntimeState> = _state
+
+    private val _pendingUsbPairOffer = MutableStateFlow<PendingUsbPairOffer?>(null)
+    val pendingUsbPairOffer: StateFlow<PendingUsbPairOffer?> = _pendingUsbPairOffer
+
+    private val pendingPairConfirms = ConcurrentHashMap<String, PendingPairExpectation>()
 
     private var wsServer: BridgeWsServer? = null
     private var activeClientSocket: org.java_websocket.WebSocket? = null
@@ -248,125 +287,248 @@ class BridgeServerService : Service() {
         )
     }
 
+    fun approvePendingUsbPairing(onResult: (Boolean, String) -> Unit) {
+        val pending = _pendingUsbPairOffer.value ?: run {
+            onResult(false, "No pending USB pairing offer")
+            return
+        }
+        _pendingUsbPairOffer.value = null
+        pairWithQrOffer(pending.rawOfferJson, onResult)
+    }
+
+    fun rejectPendingUsbPairing() {
+        val pending = _pendingUsbPairOffer.value ?: return
+        _pendingUsbPairOffer.value = null
+        Log.i(TAG, "[PAIR:${pending.correlationId}] User rejected USB pairing request from ${pending.macName}")
+        sendSignedUnpairedReply(
+            type = "auth.reject",
+            targetId = pending.macId,
+            payload = JSONObject().apply {
+                put("code", "AUTHENTICATION_FAILED")
+                put("correlationId", pending.correlationId)
+                put("message", "Pairing request was rejected on Android.")
+            },
+        )
+        _state.value = _state.value.copy(
+            lastFailureCode = "AUTHENTICATION_FAILED",
+            lastStatusNote = "[${pending.correlationId}] Rejected pairing from ${pending.macName}",
+        )
+    }
+
     fun pairWithQrOffer(rawQrJson: String, onResult: (Boolean, String) -> Unit) {
+        val corrId = UUID.randomUUID().toString().take(8)
         scope.launch {
-            try {
-                val qr = JSONObject(rawQrJson)
-                val macId = qr.getString("deviceId")
-                val macName = qr.getString("deviceName")
-                val macPub = qr.getString("publicKeySpkiB64")
-                val expiresAt = qr.getLong("expiresAt")
-                if (System.currentTimeMillis() > expiresAt) {
-                    onResult(false, "QR pairing offer has expired. Generate a fresh QR on Mac.")
+            Log.i(TAG, "[PAIR:$corrId] Validating pairing offer (len=${rawQrJson.length})")
+            val validated = when (val res = QrOfferValidator.validateAndExtract(rawQrJson, crypto::verifySignature)) {
+                is QrValidationResult.Invalid -> {
+                    Log.w(TAG, "[PAIR:$corrId] Validation failed: ${res.message}")
+                    _state.value = _state.value.copy(
+                        correlationId = corrId,
+                        lastFailureCode = res.code,
+                        lastStatusNote = "[$corrId] ${res.message}",
+                    )
+                    onResult(false, res.message)
                     return@launch
                 }
+                is QrValidationResult.Valid -> res.offer
+            }
 
-                val eph = qr.getString("ephemeralPubKeyB64")
-                val challenge = qr.getString("challengeNonce")
-                val endpoints = qr.getJSONArray("lanEndpoints")
-                val sigUrl = qr.optString("signalingUrl", "").takeIf { it.isNotEmpty() }
-                val qrSig = qr.optString("signatureB64", "")
-                val sigObj = JSONObject().apply {
-                    put("v", 1)
-                    put("deviceId", macId)
-                    put("deviceName", macName)
-                    put("platform", qr.getString("platform"))
-                    put("publicKeySpkiB64", macPub)
-                    put("ephemeralPubKeyB64", eph)
-                    put("challengeNonce", challenge)
-                    put("expiresAt", expiresAt)
-                    put("lanEndpoints", endpoints)
-                    if (sigUrl != null) put("signalingUrl", sigUrl)
+            val macId = validated.macId
+            val macName = validated.macName
+            val macPub = validated.publicKeySpkiB64
+            val fp = validated.fingerprint
+            val sigUrl = validated.signalingUrl
+            val primaryHost = validated.endpoints.firstOrNull()?.first ?: "127.0.0.1"
+            val primaryPort = validated.endpoints.firstOrNull()?.second ?: 28184
+
+            val myId = crypto.getOrCreateIdentity()
+            val acceptPayload = JSONObject().apply {
+                put("correlationId", corrId)
+                put("deviceName", myId.deviceName)
+                put("model", myId.model)
+                put("osVersion", myId.osVersion)
+                put("publicKeySpkiB64", myId.publicKeySpkiB64)
+                put("fingerprint", myId.fingerprint)
+                put("challengeNonce", validated.challengeNonce)
+                getWifiIpAddress()?.let { put("lanIp", it) }
+                put("wsPort", WS_PORT)
+            }
+            val acceptMsg = ProtocolCodec.createSignedEnvelope(
+                crypto = crypto,
+                type = "pair.accept",
+                senderId = myId.deviceId,
+                targetId = macId,
+                payload = acceptPayload,
+            )
+
+            var confirmed = false
+            var lastErrorCode = "WEBSOCKET_CONNECT_FAILED"
+            var lastErrorMsg = "WEBSOCKET_CONNECT_FAILED: Could not reach Mac pairing endpoints."
+
+            val candidateRecord = PairedMacRecord(
+                deviceId = macId,
+                deviceName = macName,
+                publicKeySpkiB64 = macPub,
+                fingerprint = fp,
+                pairedAt = System.currentTimeMillis(),
+                revoked = false,
+                lastHost = primaryHost,
+                lastPort = primaryPort,
+                signalingUrl = sigUrl,
+            )
+
+            // Path 1: reuse already-open USB/LAN :28183 WebSocket if available
+            val existingSocket = activeClientSocket
+            if (existingSocket != null && existingSocket.isOpen) {
+                Log.i(TAG, "[PAIR:$corrId] Sending pair.accept over open active WebSocket")
+                val confirmDeferred = CompletableDeferred<Boolean>()
+                pendingPairConfirms[macId] = PendingPairExpectation(macPub, candidateRecord, confirmDeferred)
+                try {
+                    existingSocket.send(acceptMsg)
+                    val acked = withTimeoutOrNull(6_000L) { confirmDeferred.await() } == true
+                    if (acked) {
+                        confirmed = true
+                    } else {
+                        lastErrorCode = "PAIRING_ACK_TIMEOUT"
+                        lastErrorMsg = "PAIRING_ACK_TIMEOUT: Active socket sent pair.accept but Mac did not confirm within 6s."
+                    }
+                } catch (e: Exception) {
+                    lastErrorCode = "WEBSOCKET_CONNECT_FAILED"
+                    lastErrorMsg = "WEBSOCKET_CONNECT_FAILED: Active socket send failed (${e.message})"
+                } finally {
+                    pendingPairConfirms.remove(macId)
                 }
-                val sigInput = CryptoUtils.canonicalJson(sigObj)
-                if (qrSig.isEmpty() || !crypto.verifySignature(macPub, sigInput.toByteArray(Charsets.UTF_8), qrSig)) {
-                    onResult(false, "QR signature verification failed. Rejecting untrusted pairing offer.")
-                    return@launch
-                }
-                val fp = CryptoUtils.computeFingerprint(
-                    android.util.Base64.decode(macPub, android.util.Base64.DEFAULT),
-                )
-                val firstEndpoint = if (endpoints.length() > 0) endpoints.getJSONObject(0) else null
-                val host = firstEndpoint?.optString("host") ?: "127.0.0.1"
-                val port = firstEndpoint?.optInt("port", 28184) ?: 28184
+            }
 
-                crypto.upsertPairedMac(
-                    PairedMacRecord(
-                        deviceId = macId,
-                        deviceName = macName,
-                        publicKeySpkiB64 = macPub,
-                        fingerprint = fp,
-                        pairedAt = System.currentTimeMillis(),
-                        revoked = false,
-                        lastHost = host,
-                        lastPort = port,
-                        signalingUrl = sigUrl,
-                    ),
-                )
-
-                val myId = crypto.getOrCreateIdentity()
-                val acceptMsg = ProtocolCodec.createSignedEnvelope(
-                    crypto = crypto,
-                    type = "pair.accept",
-                    senderId = myId.deviceId,
-                    targetId = macId,
-                    payload = JSONObject().apply {
-                        put("deviceName", myId.deviceName)
-                        put("model", myId.model)
-                        put("osVersion", myId.osVersion)
-                        put("publicKeySpkiB64", myId.publicKeySpkiB64)
-                        put("fingerprint", myId.fingerprint)
-                        put("challengeNonce", challenge)
-                    },
-                )
-
-                // Connect to Mac pairing port (try LAN IP, and fallback to USB reverse 127.0.0.1:28184)
-                val targetUrls = listOf("ws://$host:$port", "ws://127.0.0.1:28184")
-                var sent = false
+            // Path 2: try Mac pairing server (:28184) over LAN IPs and USB reverse 127.0.0.1:28184
+            if (!confirmed) {
+                val targetUrls = (validated.endpoints.map { (h, p) -> "ws://$h:$p" } + "ws://127.0.0.1:28184").distinct()
+                val attemptErrors = mutableListOf<String>()
                 for (url in targetUrls) {
-                    if (sendOneShotPairingMessage(url, acceptMsg)) {
-                        sent = true
-                        break
+                    Log.i(TAG, "[PAIR:$corrId] Attempting pairing WebSocket $url")
+                    when (val ex = sendPairingExchange(url, acceptMsg, macId, macPub, corrId)) {
+                        is PairingExchangeResult.Confirmed -> {
+                            confirmed = true
+                            break
+                        }
+                        is PairingExchangeResult.AckInvalid -> {
+                            lastErrorCode = "AUTHENTICATION_FAILED"
+                            lastErrorMsg = ex.reason
+                            attemptErrors.add("$url -> ${ex.reason}")
+                            break
+                        }
+                        is PairingExchangeResult.AckTimeout -> {
+                            lastErrorCode = "PAIRING_ACK_TIMEOUT"
+                            lastErrorMsg = ex.reason
+                            attemptErrors.add("$url -> ${ex.reason}")
+                            break
+                        }
+                        is PairingExchangeResult.ConnectFailed -> {
+                            attemptErrors.add("$url (${ex.reason})")
+                        }
                     }
                 }
-                if (sigUrl != null) {
-                    signalingUrl = sigUrl
-                    connectRemoteSignaling(sigUrl, macId)
+                if (!confirmed && lastErrorCode == "WEBSOCKET_CONNECT_FAILED") {
+                    lastErrorMsg = "WEBSOCKET_CONNECT_FAILED: Could not connect to Mac (${attemptErrors.joinToString("; ")})"
                 }
-
-                _state.value = _state.value.copy(
-                    connectedMacName = macName,
-                    lastStatusNote = if (sent) "Paired with $macName" else "Saved $macName (waiting for USB/LAN connect)",
-                )
-                onResult(true, "Paired with $macName ($fp)")
-            } catch (e: Exception) {
-                onResult(false, "Invalid QR payload: ${e.message}")
             }
+
+            if (!confirmed) {
+                Log.w(TAG, "[PAIR:$corrId] Pairing failed: $lastErrorMsg")
+                _state.value = _state.value.copy(
+                    correlationId = corrId,
+                    lastFailureCode = lastErrorCode,
+                    lastStatusNote = "[$corrId] $lastErrorMsg",
+                )
+                onResult(false, lastErrorMsg)
+                return@launch
+            }
+
+            crypto.upsertPairedMac(candidateRecord)
+            activeMacId = macId
+
+            if (sigUrl != null) {
+                signalingUrl = sigUrl
+                connectRemoteSignaling(sigUrl, macId)
+            }
+
+            val isTransportOpen = activeClientSocket?.isOpen == true
+            _state.value = _state.value.copy(
+                connectedMacName = macName,
+                authState = if (isTransportOpen) "authenticated" else _state.value.authState,
+                lastFailureCode = null,
+                correlationId = corrId,
+                lastStatusNote = "[$corrId] Paired & confirmed with $macName",
+            )
+            if (isTransportOpen) {
+                updateNotification("Authenticated · $macName")
+                sendSignedToActiveMac("device.telemetry", collectTelemetry())
+            }
+            Log.i(TAG, "[PAIR:$corrId] Pairing completed & confirmed for $macId ($fp)")
+            onResult(true, "Paired with $macName ($fp)")
         }
     }
 
-    private fun sendOneShotPairingMessage(wsUrl: String, message: String): Boolean {
-        return try {
-            var delivered = false
-            val latch = java.util.concurrent.CountDownLatch(1)
-            val req = Request.Builder().url(wsUrl).build()
-            pairingSocket = httpClient.newWebSocket(
-                req,
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        delivered = webSocket.send(message)
-                        latch.countDown()
+    private suspend fun sendPairingExchange(
+        wsUrl: String,
+        acceptMessage: String,
+        expectedMacId: String,
+        expectedMacPubKeyB64: String,
+        corrId: String,
+    ): PairingExchangeResult {
+        val result = CompletableDeferred<PairingExchangeResult>()
+        val pairingClient = httpClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder().url(wsUrl).build()
+        pairingSocket?.cancel()
+        val ws = pairingClient.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val queued = webSocket.send(acceptMessage)
+                    if (!queued) {
+                        result.complete(PairingExchangeResult.ConnectFailed("Failed to enqueue pair.accept"))
                     }
+                }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        latch.countDown()
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val verified = ProtocolCodec.verifyAndDecodeWithPublicKey(
+                        rawJson = text,
+                        expectedPublicKeySpkiB64 = expectedMacPubKeyB64,
+                        verifySig = crypto::verifySignature,
+                        replayGuard = replayGuard,
+                    )
+                    val decoded = verified.getOrElse { err ->
+                        Log.w(TAG, "[PAIR:$corrId] Invalid pair.confirm from $wsUrl: ${err.message}")
+                        result.complete(
+                            PairingExchangeResult.AckInvalid("AUTHENTICATION_FAILED: Invalid pair.confirm (${err.message})"),
+                        )
+                        return
                     }
-                },
-            )
-            latch.await(3, TimeUnit.SECONDS)
-            delivered
-        } catch (_: Exception) {
-            false
+                    if (decoded.type == "pair.confirm" &&
+                        decoded.senderId == expectedMacId &&
+                        decoded.payload.optBoolean("accepted", false)
+                    ) {
+                        result.complete(PairingExchangeResult.Confirmed)
+                        webSocket.close(1000, "pair_confirmed")
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    result.complete(PairingExchangeResult.ConnectFailed(t.message ?: "connect failed"))
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    result.complete(PairingExchangeResult.AckTimeout("PAIRING_ACK_TIMEOUT: Socket closed before pair.confirm ($reason)"))
+                }
+            },
+        )
+        pairingSocket = ws
+        return withTimeoutOrNull(5_500L) { result.await() } ?: run {
+            ws.cancel()
+            PairingExchangeResult.AckTimeout("PAIRING_ACK_TIMEOUT: Timed out waiting for pair.confirm from $wsUrl")
         }
     }
 
@@ -490,7 +652,7 @@ class BridgeServerService : Service() {
 
         telemetryJob = scope.launch {
             while (isActive) {
-                if (activeClientSocket != null || activeMacId != null) {
+                if (activeClientSocket != null && _state.value.authState == "authenticated" && activeMacId != null) {
                     sendSignedToActiveMac("device.telemetry", collectTelemetry())
                 }
                 delay(5000)
@@ -535,18 +697,23 @@ class BridgeServerService : Service() {
             activeClientSocket = conn
             val remoteIp = conn.remoteSocketAddress?.address?.hostAddress ?: ""
             val mode = if (remoteIp == "127.0.0.1" || remoteIp == "::1") "usb" else "lan"
+            Log.i(TAG, "[TRANSPORT] Inbound WebSocket opened mode=$mode remote=$remoteIp")
             _state.value = _state.value.copy(
                 activeTransport = mode,
-                lastStatusNote = "Mac connected via ${mode.uppercase()}",
+                authState = "unauthenticated",
+                lastFailureCode = null,
+                lastStatusNote = "Transport open via ${mode.uppercase()} — awaiting auth handshake",
             )
-            updateNotification("Connected via ${mode.uppercase()}")
+            updateNotification("Transport open (${mode.uppercase()}) — awaiting auth")
         }
 
         override fun onClose(conn: org.java_websocket.WebSocket?, code: Int, reason: String?, remote: Boolean) {
             if (activeClientSocket == conn) {
                 activeClientSocket = null
+                Log.i(TAG, "[TRANSPORT] Active WebSocket closed code=$code")
                 _state.value = _state.value.copy(
                     activeTransport = "disconnected",
+                    authState = "unauthenticated",
                     lastStatusNote = "Mac disconnected",
                 )
                 updateNotification("Ready on port $WS_PORT")
@@ -561,8 +728,243 @@ class BridgeServerService : Service() {
         override fun onStart() {}
     }
 
+    private fun sendSignedUnpairedReply(type: String, targetId: String?, payload: JSONObject) {
+        val myId = crypto.getOrCreateIdentity()
+        val fullPayload = JSONObject(payload.toString()).apply {
+            put("publicKeySpkiB64", myId.publicKeySpkiB64)
+            put("fingerprint", myId.fingerprint)
+            put("deviceName", myId.deviceName)
+        }
+        val msg = ProtocolCodec.createSignedEnvelope(
+            crypto = crypto,
+            type = type,
+            senderId = myId.deviceId,
+            targetId = targetId,
+            payload = fullPayload,
+        )
+        val localSock = activeClientSocket
+        if (localSock != null && localSock.isOpen) {
+            try {
+                localSock.send(msg)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        mirrorManager.sendDataChannelText(msg)
+    }
+
     private suspend fun handleInboundJson(rawJson: String, viaRemote: Boolean) {
-        val decoded = ProtocolCodec.verifyAndDecode(rawJson, crypto, replayGuard).getOrElse {
+        val outer = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return
+        }
+        val version = outer.optInt("v", -1)
+        val outerType = outer.optString("type", "")
+        val outerSenderId = outer.optString("senderId", "")
+        val outerPayload = outer.optJSONObject("payload")
+
+        if (version != ProtocolConstants.VERSION) {
+            Log.w(TAG, "[PROTO] Rejected version=$version type=$outerType sender=$outerSenderId")
+            sendSignedUnpairedReply(
+                type = "auth.reject",
+                targetId = outerSenderId.takeIf { it.isNotEmpty() },
+                payload = JSONObject().apply {
+                    put("code", "PROTOCOL_VERSION_MISMATCH")
+                    put("message", "PROTOCOL_VERSION_MISMATCH: Unsupported protocol version $version")
+                },
+            )
+            return
+        }
+
+        // Handle pending pair.confirm over open USB/LAN channel before sender is saved
+        if (outerType == "pair.confirm") {
+            val expectation = pendingPairConfirms[outerSenderId]
+            if (expectation != null) {
+                val res = ProtocolCodec.verifyAndDecodeWithPublicKey(
+                    rawJson = rawJson,
+                    expectedPublicKeySpkiB64 = expectation.expectedMacPubKeyB64,
+                    verifySig = crypto::verifySignature,
+                    replayGuard = replayGuard,
+                )
+                val ok = res.getOrNull()?.payload?.optBoolean("accepted", false) == true
+                if (ok) {
+                    crypto.upsertPairedMac(expectation.candidateRecord)
+                    activeMacId = outerSenderId
+                } else {
+                    Log.w(TAG, "[PAIR] Rejected invalid pair.confirm over active channel from $outerSenderId")
+                }
+                expectation.deferred.complete(ok)
+                return
+            }
+        }
+
+        // Handle pre-trust auth.challenge & USB/LAN pair.qr_offer before trusted-only filter
+        if (outerType == "auth.challenge" && outerPayload != null) {
+            val corrId = outerPayload.optString("correlationId", outer.optString("id", "").take(8))
+            val allPaired = crypto.listPairedMacs()
+            val macRecord = allPaired.firstOrNull { it.deviceId == outerSenderId }
+            if (macRecord == null) {
+                Log.w(TAG, "[AUTH:$corrId] DEVICE_NOT_REGISTERED sender=$outerSenderId")
+                _state.value = _state.value.copy(
+                    authState = "unauthenticated",
+                    correlationId = corrId,
+                    lastFailureCode = "DEVICE_NOT_REGISTERED",
+                    lastStatusNote = "[$corrId] DEVICE_NOT_REGISTERED: Unpaired Mac connected",
+                )
+                sendSignedUnpairedReply(
+                    type = "auth.reject",
+                    targetId = outerSenderId.takeIf { it.isNotEmpty() },
+                    payload = JSONObject().apply {
+                        put("code", "DEVICE_NOT_REGISTERED")
+                        put("correlationId", corrId)
+                        put("message", "Mac is not registered on this Android phone. Scan QR on Mac or approve USB pairing.")
+                    },
+                )
+                return
+            }
+            if (macRecord.revoked) {
+                Log.w(TAG, "[AUTH:$corrId] Revoked Mac attempted auth sender=$outerSenderId")
+                _state.value = _state.value.copy(
+                    authState = "unauthenticated",
+                    correlationId = corrId,
+                    lastFailureCode = "AUTHENTICATION_FAILED",
+                    lastStatusNote = "[$corrId] AUTHENTICATION_FAILED: Mac is revoked",
+                )
+                sendSignedUnpairedReply(
+                    type = "auth.reject",
+                    targetId = outerSenderId,
+                    payload = JSONObject().apply {
+                        put("code", "AUTHENTICATION_FAILED")
+                        put("correlationId", corrId)
+                        put("message", "Mac device credentials have been revoked on Android.")
+                    },
+                )
+                return
+            }
+            val verified = ProtocolCodec.verifyAndDecode(rawJson, crypto, replayGuard)
+            verified.getOrElse { err ->
+                Log.w(TAG, "[AUTH:$corrId] Challenge signature/replay error: ${err.message}")
+                _state.value = _state.value.copy(
+                    authState = "unauthenticated",
+                    correlationId = corrId,
+                    lastFailureCode = "AUTHENTICATION_FAILED",
+                    lastStatusNote = "[$corrId] AUTHENTICATION_FAILED: ${err.message}",
+                )
+                sendSignedUnpairedReply(
+                    type = "auth.reject",
+                    targetId = outerSenderId,
+                    payload = JSONObject().apply {
+                        put("code", "AUTHENTICATION_FAILED")
+                        put("correlationId", corrId)
+                        put("message", "Challenge authentication failed: ${err.message}")
+                    },
+                )
+                return
+            }
+            activeMacId = outerSenderId
+            val myId = crypto.getOrCreateIdentity()
+            val transportMode = if (viaRemote) "webrtc_direct" else _state.value.activeTransport
+            _state.value = _state.value.copy(
+                connectedMacName = macRecord.deviceName,
+                activeTransport = transportMode,
+                authState = "authenticated",
+                correlationId = corrId,
+                lastFailureCode = null,
+                lastStatusNote = "[$corrId] Authenticated ${macRecord.deviceName} (${transportMode.uppercase()})",
+            )
+            updateNotification("Authenticated · ${macRecord.deviceName}")
+            sendSignedToActiveMac(
+                "auth.response",
+                JSONObject().apply {
+                    put("correlationId", corrId)
+                    put("challengeNonce", outerPayload.optString("nonce", ""))
+                    put("deviceName", myId.deviceName)
+                    put("model", myId.model)
+                    put("osVersion", myId.osVersion)
+                    put("publicKeySpkiB64", myId.publicKeySpkiB64)
+                    put("fingerprint", myId.fingerprint)
+                    put("authenticated", true)
+                },
+            )
+            sendSignedToActiveMac("device.telemetry", collectTelemetry())
+            Log.i(TAG, "[AUTH:$corrId] Authenticated Mac ${macRecord.deviceName} ($outerSenderId)")
+            return
+        }
+
+        if (outerType == "pair.qr_offer" && outerPayload != null) {
+            val corrId = outerPayload.optString("correlationId", outer.optString("id", "").take(8))
+            val offerObj = outerPayload.optJSONObject("offer")
+            val senderPub = offerObj?.optString("publicKeySpkiB64", "") ?: ""
+            if (offerObj == null || senderPub.isEmpty()) {
+                sendSignedUnpairedReply(
+                    type = "auth.reject",
+                    targetId = outerSenderId.takeIf { it.isNotEmpty() },
+                    payload = JSONObject().apply {
+                        put("code", "QR_INVALID_FORMAT")
+                        put("correlationId", corrId)
+                        put("message", "QR_INVALID_FORMAT: Missing offer payload in pair.qr_offer")
+                    },
+                )
+                return
+            }
+            val envCheck = ProtocolCodec.verifyAndDecodeWithPublicKey(
+                rawJson = rawJson,
+                expectedPublicKeySpkiB64 = senderPub,
+                verifySig = crypto::verifySignature,
+                replayGuard = replayGuard,
+            )
+            if (envCheck.isFailure) {
+                val errMsg = envCheck.exceptionOrNull()?.message ?: "signature invalid"
+                Log.w(TAG, "[PAIR:$corrId] Rejected pair.qr_offer envelope: $errMsg")
+                sendSignedUnpairedReply(
+                    type = "auth.reject",
+                    targetId = outerSenderId,
+                    payload = JSONObject().apply {
+                        put("code", "QR_SIGNATURE_INVALID")
+                        put("correlationId", corrId)
+                        put("message", "QR_SIGNATURE_INVALID: Outer envelope verification failed ($errMsg)")
+                    },
+                )
+                return
+            }
+            val rawOffer = offerObj.toString()
+            when (val res = QrOfferValidator.validateAndExtract(rawOffer, crypto::verifySignature)) {
+                is QrValidationResult.Invalid -> {
+                    Log.w(TAG, "[PAIR:$corrId] Rejected USB pair.qr_offer: ${res.message}")
+                    sendSignedUnpairedReply(
+                        type = "auth.reject",
+                        targetId = outerSenderId,
+                        payload = JSONObject().apply {
+                            put("code", res.code)
+                            put("correlationId", corrId)
+                            put("message", res.message)
+                        },
+                    )
+                }
+                is QrValidationResult.Valid -> {
+                    val offer = res.offer
+                    Log.i(TAG, "[PAIR:$corrId] Received valid USB pair.qr_offer from ${offer.macName} (${offer.fingerprint})")
+                    _pendingUsbPairOffer.value = PendingUsbPairOffer(
+                        correlationId = corrId,
+                        macId = offer.macId,
+                        macName = offer.macName,
+                        model = offer.model,
+                        fingerprint = offer.fingerprint,
+                        rawOfferJson = rawOffer,
+                        expiresAt = offer.expiresAt,
+                    )
+                    _state.value = _state.value.copy(
+                        correlationId = corrId,
+                        lastStatusNote = "[$corrId] Tap Approve Pairing on Android to pair ${offer.macName}",
+                    )
+                }
+            }
+            return
+        }
+
+        val decoded = ProtocolCodec.verifyAndDecode(rawJson, crypto, replayGuard).getOrElse { err ->
+            Log.w(TAG, "[PROTO] Dropped message type=$outerType sender=$outerSenderId reason=${err.message}")
             return
         }
         activeMacId = decoded.senderId
@@ -570,6 +972,8 @@ class BridgeServerService : Service() {
         _state.value = _state.value.copy(
             connectedMacName = trustedMac?.deviceName ?: decoded.senderId,
             activeTransport = if (viaRemote) "webrtc_direct" else _state.value.activeTransport,
+            authState = "authenticated",
+            lastFailureCode = null,
         )
 
         val p = decoded.payload

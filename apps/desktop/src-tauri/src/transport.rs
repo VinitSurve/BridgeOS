@@ -40,6 +40,7 @@ pub struct TransportStatus {
 
 pub struct TransportManager {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    pairing_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     status: Arc<Mutex<TransportStatus>>,
     discovered_lan: Arc<Mutex<Vec<DiscoveredLanDevice>>>,
 }
@@ -48,6 +49,7 @@ impl TransportManager {
     pub fn new() -> Self {
         Self {
             tx: Arc::new(Mutex::new(None)),
+            pairing_tx: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(TransportStatus {
                 connected: false,
                 mode: "disconnected".to_string(),
@@ -118,6 +120,25 @@ impl TransportManager {
         }
     }
 
+    pub async fn send_pairing_reply(&self, json_msg: String) -> Result<(), String> {
+        let mut delivered = false;
+        if let Some(pair_sender) = self.pairing_tx.lock().await.as_ref() {
+            if pair_sender.send(json_msg.clone()).is_ok() {
+                delivered = true;
+            }
+        }
+        if let Some(active_sender) = self.tx.lock().await.as_ref() {
+            if active_sender.send(json_msg).is_ok() {
+                delivered = true;
+            }
+        }
+        if delivered {
+            Ok(())
+        } else {
+            Err("No open pairing or active peer socket for pair.confirm".to_string())
+        }
+    }
+
     pub async fn disconnect(&self) {
         *self.tx.lock().await = None;
         *self.status.lock().await = TransportStatus {
@@ -132,11 +153,11 @@ impl TransportManager {
         let forward = std::process::Command::new(adb_bin)
             .args(["-s", serial, "forward", "tcp:28183", "tcp:28183"])
             .output()
-            .map_err(|e| format!("adb forward failed: {e}"))?;
+            .map_err(|e| format!("USB_FORWARD_FAILED: {e}"))?;
         if !forward.status.success() {
             return Err(format!(
-                "adb forward error: {}",
-                String::from_utf8_lossy(&forward.stderr)
+                "USB_FORWARD_FAILED: {}",
+                String::from_utf8_lossy(&forward.stderr).trim()
             ));
         }
         // Also reverse-forward desktop pairing/callback port 28184 so phone can reach desktop on USB
@@ -163,7 +184,7 @@ impl TransportManager {
 
         let (ws_stream, _) = connect_async(url)
             .await
-            .map_err(|e| format!("WebSocket connection to {url} failed: {e}"))?;
+            .map_err(|e| format!("WEBSOCKET_CONNECT_FAILED ({url}): {e}"))?;
         let (mut write, mut read) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -222,29 +243,20 @@ impl TransportManager {
     }
 
     pub fn start_local_pairing_server(&self, app: AppHandle) {
-        let tx_ref = Arc::clone(&self.tx);
-        let status_ref = Arc::clone(&self.status);
+        let pairing_tx_ref = Arc::clone(&self.pairing_tx);
         tauri::async_runtime::spawn(async move {
             let Ok(listener) = TcpListener::bind("0.0.0.0:28184").await else {
+                eprintln!("[BridgeOS:pairing] Failed to bind pairing server on 0.0.0.0:28184");
                 return;
             };
-            while let Ok((stream, addr)) = listener.accept().await {
+            while let Ok((stream, _addr)) = listener.accept().await {
                 let app_c = app.clone();
-                let tx_c = Arc::clone(&tx_ref);
-                let status_c = Arc::clone(&status_ref);
+                let pairing_tx_c = Arc::clone(&pairing_tx_ref);
                 tauri::async_runtime::spawn(async move {
                     if let Ok(ws) = accept_async(stream).await {
                         let (mut write, mut read) = ws.split();
                         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                        *tx_c.lock().await = Some(tx);
-                        let st = TransportStatus {
-                            connected: true,
-                            mode: "lan".to_string(),
-                            endpoint: Some(format!("incoming://{}", addr.ip())),
-                            last_error: None,
-                        };
-                        *status_c.lock().await = st.clone();
-                        let _ = app_c.emit("bridge://transport-status", &st);
+                        *pairing_tx_c.lock().await = Some(tx);
                         loop {
                             tokio::select! {
                                 Some(out) = rx.recv() => {
@@ -257,12 +269,17 @@ impl TransportManager {
                                         Some(Ok(Message::Text(txt))) => {
                                             let _ = app_c.emit("bridge://message", txt.to_string());
                                         }
-                                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                        Some(Ok(Message::Close(_))) => {
+                                            let _ = write.close().await;
+                                            break;
+                                        }
+                                        None | Some(Err(_)) => break,
                                         _ => {}
                                     }
                                 }
                             }
                         }
+                        *pairing_tx_c.lock().await = None;
                     }
                 });
             }

@@ -4,6 +4,7 @@ import android.util.Base64
 import dev.bridgeos.app.crypto.CryptoManager
 import dev.bridgeos.app.crypto.CryptoUtils
 import dev.bridgeos.app.crypto.ReplayGuard
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -127,6 +128,169 @@ object ProtocolCodec {
                 timestamp = timestamp,
                 nonce = nonce,
                 payload = payload,
+            ),
+        )
+    }
+
+    fun verifyAndDecodeWithPublicKey(
+        rawJson: String,
+        expectedPublicKeySpkiB64: String,
+        verifySig: (String, ByteArray, String) -> Boolean,
+        replayGuard: ReplayGuard,
+    ): Result<DecodedEnvelope> {
+        if (rawJson.toByteArray(Charsets.UTF_8).size > ProtocolConstants.MAX_CONTROL_BYTES) {
+            return Result.failure(IllegalArgumentException("message_exceeds_max_size"))
+        }
+        val obj = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return Result.failure(IllegalArgumentException("invalid_json"))
+        }
+        val version = obj.optInt("v", -1)
+        if (version != ProtocolConstants.VERSION) {
+            return Result.failure(IllegalArgumentException("PROTOCOL_VERSION_MISMATCH: version=$version"))
+        }
+        val id = obj.optString("id", "")
+        val type = obj.optString("type", "")
+        val senderId = obj.optString("senderId", "")
+        val targetId = obj.optString("targetId", "").takeIf { it.isNotEmpty() }
+        val timestamp = obj.optLong("timestamp", -1L)
+        val nonce = obj.optString("nonce", "")
+        val payload = obj.optJSONObject("payload")
+            ?: return Result.failure(IllegalArgumentException("missing_payload"))
+        val sig = obj.optString("signatureB64", "")
+        if (id.isEmpty() || type.isEmpty() || senderId.isEmpty() || sig.isEmpty()) {
+            return Result.failure(IllegalArgumentException("missing_required_fields"))
+        }
+        if (!replayGuard.checkAndRecord(nonce, timestamp)) {
+            return Result.failure(SecurityException("replay_or_clock_skew_rejected"))
+        }
+        val unsigned = JSONObject(obj.toString()).apply { remove("signatureB64") }
+        val canonical = CryptoUtils.canonicalJson(unsigned)
+        if (!verifySig(expectedPublicKeySpkiB64, canonical.toByteArray(Charsets.UTF_8), sig)) {
+            return Result.failure(SecurityException("invalid_signature"))
+        }
+        return Result.success(
+            DecodedEnvelope(
+                id = id,
+                type = type,
+                senderId = senderId,
+                targetId = targetId,
+                timestamp = timestamp,
+                nonce = nonce,
+                payload = payload,
+            ),
+        )
+    }
+}
+
+data class ValidatedQrOffer(
+    val macId: String,
+    val macName: String,
+    val model: String,
+    val platform: String,
+    val publicKeySpkiB64: String,
+    val fingerprint: String,
+    val ephemeralPubKeyB64: String,
+    val challengeNonce: String,
+    val expiresAt: Long,
+    val endpoints: List<Pair<String, Int>>,
+    val signalingUrl: String?,
+)
+
+sealed class QrValidationResult {
+    data class Valid(val offer: ValidatedQrOffer) : QrValidationResult()
+    data class Invalid(val code: String, val message: String) : QrValidationResult()
+}
+
+object QrOfferValidator {
+    fun validateAndExtract(
+        rawQrJson: String,
+        verifySig: (String, ByteArray, String) -> Boolean,
+        decodeBase64: (String) -> ByteArray = { Base64.decode(it, Base64.DEFAULT) },
+        expectedFingerprint: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): QrValidationResult {
+        val qr = try {
+            JSONObject(rawQrJson)
+        } catch (e: Exception) {
+            return QrValidationResult.Invalid("QR_INVALID_FORMAT", "QR_INVALID_FORMAT: Invalid JSON payload (${e.message})")
+        }
+
+        val version = qr.optInt("v", -1)
+        if (version == -1) {
+            return QrValidationResult.Invalid("QR_INVALID_FORMAT", "QR_INVALID_FORMAT: Missing protocol version 'v'")
+        }
+        if (version != ProtocolConstants.VERSION) {
+            return QrValidationResult.Invalid("PROTOCOL_VERSION_MISMATCH", "PROTOCOL_VERSION_MISMATCH: Unsupported protocol version $version")
+        }
+
+        val macId = qr.optString("deviceId", "")
+        val macName = qr.optString("deviceName", "")
+        val platform = qr.optString("platform", "")
+        val model = qr.optString("model", "Mac")
+        val macPub = qr.optString("publicKeySpkiB64", "")
+        val eph = qr.optString("ephemeralPubKeyB64", "")
+        val challenge = qr.optString("challengeNonce", "")
+        val expiresAt = qr.optLong("expiresAt", -1L)
+        val endpointsArr: JSONArray? = qr.optJSONArray("lanEndpoints")
+        val qrSig = qr.optString("signatureB64", "")
+        val sigUrl = qr.optString("signalingUrl", "").takeIf { it.isNotEmpty() }
+
+        if (macId.isEmpty() || macName.isEmpty() || platform.isEmpty() || macPub.isEmpty() || eph.isEmpty() || challenge.isEmpty() || expiresAt <= 0L || endpointsArr == null) {
+            return QrValidationResult.Invalid("QR_INVALID_FORMAT", "QR_INVALID_FORMAT: Missing required QR pairing fields")
+        }
+
+        if (nowMs > expiresAt) {
+            return QrValidationResult.Invalid("QR_EXPIRED", "QR_EXPIRED: QR pairing offer expired. Generate a fresh QR on Mac.")
+        }
+
+        val sigObj = JSONObject().apply {
+            put("v", version)
+            put("deviceId", macId)
+            put("deviceName", macName)
+            put("platform", platform)
+            put("publicKeySpkiB64", macPub)
+            put("ephemeralPubKeyB64", eph)
+            put("challengeNonce", challenge)
+            put("expiresAt", expiresAt)
+            put("lanEndpoints", endpointsArr)
+            if (sigUrl != null) put("signalingUrl", sigUrl)
+        }
+        val sigInput = CryptoUtils.canonicalJson(sigObj)
+        if (qrSig.isEmpty() || !verifySig(macPub, sigInput.toByteArray(Charsets.UTF_8), qrSig)) {
+            return QrValidationResult.Invalid("QR_SIGNATURE_INVALID", "QR_SIGNATURE_INVALID: QR signature verification failed. Rejecting untrusted offer.")
+        }
+
+        val fp = try {
+            CryptoUtils.computeFingerprint(decodeBase64(macPub))
+        } catch (e: Exception) {
+            return QrValidationResult.Invalid("QR_INVALID_FORMAT", "QR_INVALID_FORMAT: Invalid public key encoding (${e.message})")
+        }
+        if (expectedFingerprint != null && expectedFingerprint != fp) {
+            return QrValidationResult.Invalid("DEVICE_FINGERPRINT_MISMATCH", "DEVICE_FINGERPRINT_MISMATCH: Expected $expectedFingerprint but got $fp")
+        }
+
+        val endpoints = (0 until endpointsArr.length()).mapNotNull { idx ->
+            val obj = endpointsArr.optJSONObject(idx) ?: return@mapNotNull null
+            val h = obj.optString("host", "")
+            val p = obj.optInt("port", 28184)
+            if (h.isNotEmpty() && p in 1..65535) h to p else null
+        }
+
+        return QrValidationResult.Valid(
+            ValidatedQrOffer(
+                macId = macId,
+                macName = macName,
+                model = model,
+                platform = platform,
+                publicKeySpkiB64 = macPub,
+                fingerprint = fp,
+                ephemeralPubKeyB64 = eph,
+                challengeNonce = challenge,
+                expiresAt = expiresAt,
+                endpoints = endpoints,
+                signalingUrl = sigUrl,
             ),
         )
     }
