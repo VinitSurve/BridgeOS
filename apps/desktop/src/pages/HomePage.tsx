@@ -84,8 +84,8 @@ export function HomePage({
       return;
     }
     QRCode.toDataURL(JSON.stringify(pairingOffer), {
-      width: 360,
-      margin: 2,
+      width: 512,
+      margin: 3,
       errorCorrectionLevel: "M",
     })
       .then(setQrDataUrl)
@@ -214,12 +214,11 @@ export function HomePage({
                 src={qrDataUrl}
                 alt="BridgeOS Pairing QR Code"
                 style={{
-                  width: 240,
-                  height: 240,
+                  width: 256,
+                  height: 256,
                   borderRadius: 10,
                   background: "#fff",
                   padding: 8,
-                  imageRendering: "pixelated",
                   flexShrink: 0,
                 }}
               />

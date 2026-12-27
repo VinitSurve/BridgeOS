@@ -182,7 +182,9 @@ fun BridgeAndroidApp(
 
     val launchQrScan = {
         val opts = ScanOptions().apply {
-            setPrompt("Scan BridgeOS QR on your Mac")
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setCaptureActivity(PortraitCaptureActivity::class.java)
+            setPrompt("Align BridgeOS QR inside the box")
             setBeepEnabled(false)
             setOrientationLocked(true)
         }
