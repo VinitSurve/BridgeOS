@@ -3,6 +3,7 @@ import {
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SIGNALING_URL,
   computeSignalingRoomId,
+  formatTelemetryMetric,
   isAuthenticatedSession,
   sanitizeRemotePath,
   sha256Hex,
@@ -104,5 +105,16 @@ describe("@bridgeos/desktop", () => {
 
     const landscapeWin = fitAspectBox(800, 580, 1600, 720);
     expect(landscapeWin).toEqual({ width: 800, height: 360 });
+  });
+
+  it("formats missing or null scrcpy telemetry metrics as N/A instead of null FPS", () => {
+    expect(formatTelemetryMetric(null, "FPS")).toBe("N/A");
+    expect(formatTelemetryMetric(undefined, "FPS")).toBe("N/A");
+    expect(formatTelemetryMetric(Number.NaN, "FPS")).toBe("N/A");
+    expect(formatTelemetryMetric("")).toBe("N/A");
+    expect(formatTelemetryMetric(0, "FPS")).toBe("0 FPS");
+    expect(formatTelemetryMetric(60, "FPS")).toBe("60 FPS");
+    expect(formatTelemetryMetric("720x1600")).toBe("720x1600");
+    expect(formatTelemetryMetric(2.4, "%")).toBe("2.4 %");
   });
 });

@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { MirrorDiagnostics, TransportMode } from "@bridgeos/shared-types";
 import type { RemoteInputEvent } from "@bridgeos/protocol";
-import type { AdbDeviceInfo, ScrcpyStatus } from "../services/bridgeClient";
+import { formatTelemetryMetric, type AdbDeviceInfo, type ScrcpyStatus } from "../services/bridgeClient";
 import type { H264DecoderMetrics } from "../services/h264Decoder";
 
 export interface AndroidMirrorPipelineStats {
@@ -33,6 +33,7 @@ export interface AndroidMirrorPipelineStats {
 
 interface MirrorPageProps {
   connected: boolean;
+  pairedCount?: number;
   transportMode: TransportMode;
   adbDevices: AdbDeviceInfo[];
   scrcpyStatus: ScrcpyStatus | null;
@@ -95,6 +96,7 @@ export function fitAspectBox(
 
 export function MirrorPage({
   connected,
+  pairedCount = 0,
   transportMode,
   adbDevices,
   scrcpyStatus,
@@ -517,14 +519,62 @@ export function MirrorPage({
         </div>
       </div>
 
-      {engine !== "embedded" ? (
+          {engine !== "embedded" ? (
         <div className="card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
             <span style={{ fontWeight: 600, fontSize: 14 }}>
-              Live Hardware Mirror Telemetry {scrcpyStatus?.running ? "· ACTIVE" : ""}
+              Live Hardware Mirror Telemetry{" "}
+              {scrcpyStatus?.videoStreamActive
+                ? "· STREAMING"
+                : scrcpyStatus?.running
+                  ? "· CONNECTING"
+                  : ""}
+            </span>
+            <span
+              className={`pill ${
+                scrcpyStatus?.videoStreamActive
+                  ? "ok"
+                  : scrcpyStatus?.lastError && !scrcpyStatus?.running
+                    ? "danger"
+                    : "warn"
+              }`}
+              style={{ fontSize: 11 }}
+            >
+              {scrcpyStatus?.videoStreamActive
+                ? "Video Stream Active"
+                : scrcpyStatus?.running
+                  ? "Process Running (Awaiting Frames)"
+                  : scrcpyStatus?.sessionState === "error"
+                    ? "Exited with Error"
+                    : "Stopped"}
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 6,
+              marginBottom: 10,
+            }}
+          >
+            <span className={`pill ${scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              ADB USB: {scrcpyStatus?.adbConnected || Boolean(readyAdb) ? "Connected" : "Offline"}
+            </span>
+            <span className={`pill ${pairedCount > 0 ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              Device: {pairedCount > 0 ? `Paired (${pairedCount})` : "Unpaired"}
+            </span>
+            <span className={`pill ${connected ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              BridgeOS Auth: {connected ? `Authenticated (${transportMode})` : "Disconnected"}
             </span>
             <span className={`pill ${scrcpyStatus?.running ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
-              {scrcpyStatus?.running ? "Metal + VideoToolbox Live" : "Stopped"}
+              scrcpy Process: {scrcpyStatus?.running ? `PID ${scrcpyStatus.pid ?? "N/A"}` : "Stopped"}
+            </span>
+            <span className={`pill ${scrcpyStatus?.videoStreamActive ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              Video Stream: {scrcpyStatus?.videoStreamActive ? "Active" : scrcpyStatus?.running ? "Negotiating" : "Inactive"}
+            </span>
+            <span className={`pill ${scrcpyStatus?.inputActive ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              Remote Input: {scrcpyStatus?.inputActive ? "Active" : "Inactive"}
             </span>
           </div>
 
@@ -542,13 +592,20 @@ export function MirrorPage({
               color: "var(--text-secondary)",
             }}
           >
-            <div>Resolution: <strong>{scrcpyStatus?.resolution ?? "—"}</strong></div>
-            <div>Live FPS: <strong>{scrcpyStatus?.fps !== undefined ? `${scrcpyStatus.fps} FPS` : "—"}</strong></div>
-            <div>Frames Skipped: <strong>{scrcpyStatus?.framesSkipped ?? 0}</strong></div>
-            <div>Mac CPU: <strong>{scrcpyStatus?.cpuPercent !== undefined ? `${scrcpyStatus.cpuPercent}%` : "—"}</strong></div>
-            <div>Mac RAM: <strong>{scrcpyStatus?.memoryMb !== undefined ? `${scrcpyStatus.memoryMb} MB` : "—"}</strong></div>
-            <div>Decoder: <strong>{scrcpyStatus?.decoderInfo ?? "VideoToolbox + Metal"}</strong></div>
+            <div>Resolution: <strong>{formatTelemetryMetric(scrcpyStatus?.resolution)}</strong></div>
+            <div>Live FPS: <strong>{formatTelemetryMetric(scrcpyStatus?.fps, "FPS")}</strong></div>
+            <div>Frames Skipped: <strong>{formatTelemetryMetric(scrcpyStatus?.framesSkipped)}</strong></div>
+            <div>Frames Streamed: <strong>{scrcpyStatus?.videoStreamActive ? scrcpyStatus.framesReceived : "N/A"}</strong></div>
+            <div>Mac CPU: <strong>{formatTelemetryMetric(scrcpyStatus?.cpuPercent, "%")}</strong></div>
+            <div>Mac RAM: <strong>{formatTelemetryMetric(scrcpyStatus?.memoryMb, "MB")}</strong></div>
+            <div>Decoder: <strong>{formatTelemetryMetric(scrcpyStatus?.decoderInfo)}</strong></div>
           </div>
+
+          {scrcpyStatus?.stayAwakeWarning && (
+            <div style={{ color: "var(--amber)", fontSize: 12, marginBottom: 8 }}>
+              <strong>Notice:</strong> {scrcpyStatus.stayAwakeWarning}
+            </div>
+          )}
 
           {scrcpyStatus?.inputMode && (
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>

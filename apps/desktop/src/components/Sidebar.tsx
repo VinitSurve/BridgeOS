@@ -12,7 +12,11 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { TransportMode } from "@bridgeos/shared-types";
-import type { SessionAuthState } from "../services/bridgeClient";
+import {
+  formatTelemetryMetric,
+  type ScrcpyStatus,
+  type SessionAuthState,
+} from "../services/bridgeClient";
 
 export type NavTab =
   | "home"
@@ -31,6 +35,8 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   transportMode: TransportMode;
   authState: SessionAuthState;
+  scrcpyStatus?: ScrcpyStatus | null;
+  adbConnected?: boolean;
   unreadNotifications: number;
   activeTransfers: number;
   onEmergencyDisconnect: () => void;
@@ -54,6 +60,8 @@ export function Sidebar({
   onSelectTab,
   transportMode,
   authState,
+  scrcpyStatus = null,
+  adbConnected = false,
   unreadNotifications,
   activeTransfers,
   onEmergencyDisconnect,
@@ -93,11 +101,31 @@ export function Sidebar({
       </nav>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8 }}>
+        {scrcpyStatus?.running && (
+          <div className={`pill ${scrcpyStatus.videoStreamActive ? "ok" : "warn"}`}>
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: scrcpyStatus.videoStreamActive ? "var(--green)" : "var(--amber)",
+              }}
+            />
+            <span>
+              {scrcpyStatus.videoStreamActive
+                ? `Mirror Live · ${formatTelemetryMetric(scrcpyStatus.fps, "FPS")}`
+                : "Mirror Connecting…"}
+            </span>
+          </div>
+        )}
+
         <div
           className={`pill ${
             transportMode !== "disconnected" && authState === "authenticated"
               ? "ok"
-              : "warn"
+              : adbConnected
+                ? "warn"
+                : "warn"
           }`}
         >
           <span
@@ -115,7 +143,9 @@ export function Sidebar({
           />
           <span>
             {transportMode === "disconnected"
-              ? "Disconnected"
+              ? adbConnected
+                ? "BridgeOS WS Offline · ADB Ready"
+                : "BridgeOS Disconnected"
               : authState === "error"
                 ? "Auth Required / Error"
                 : authState !== "authenticated"

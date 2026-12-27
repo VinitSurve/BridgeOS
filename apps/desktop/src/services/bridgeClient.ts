@@ -45,23 +45,46 @@ export interface DiscoveredLanDevice {
   discoveredAt: number;
 }
 
+export type ScrcpySessionState = "stopped" | "connecting" | "streaming" | "error";
+
 export interface ScrcpyStatus {
   running: boolean;
+  sessionState: ScrcpySessionState;
+  adbConnected: boolean;
+  videoStreamActive: boolean;
+  inputActive: boolean;
+  framesReceived: number;
   scrcpyAvailable: boolean;
-  scrcpyPath?: string;
+  scrcpyPath?: string | null;
   adbAvailable: boolean;
-  adbPath?: string;
-  pid?: number;
-  mode?: string;
-  fps?: number;
-  framesSkipped?: number;
-  resolution?: string;
-  inputMode?: string;
-  decoderInfo?: string;
-  cpuPercent?: number;
-  memoryMb?: number;
+  adbPath?: string | null;
+  pid?: number | null;
+  mode?: string | null;
+  fps?: number | null;
+  framesSkipped?: number | null;
+  resolution?: string | null;
+  inputMode?: string | null;
+  decoderInfo?: string | null;
+  cpuPercent?: number | null;
+  memoryMb?: number | null;
+  stayAwakeSupported: boolean;
+  stayAwakeWarning?: string | null;
   lastLogs: string[];
-  lastError?: string;
+  lastError?: string | null;
+}
+
+export function formatTelemetryMetric(
+  value: number | string | null | undefined,
+  suffix = "",
+  fallback = "N/A",
+): string {
+  if (value === null || value === undefined || value === "") {
+    return fallback;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return fallback;
+  }
+  return suffix ? `${value} ${suffix}` : String(value);
 }
 
 export interface PairingQrOffer {

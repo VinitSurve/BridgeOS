@@ -526,6 +526,12 @@ pub fn run() {
             write_download_chunk_b64,
             get_default_downloads_dir,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BridgeOS desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building BridgeOS desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                tauri::async_runtime::block_on(state.scrcpy_mgr.stop());
+            }
+        });
 }

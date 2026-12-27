@@ -1069,6 +1069,8 @@ export function App() {
         onSelectTab={setActiveTab}
         transportMode={transportMode}
         authState={authState}
+        scrcpyStatus={scrcpyStatus}
+        adbConnected={adbDevices.some((d) => d.state === "device")}
         unreadNotifications={notifications.length}
         activeTransfers={transfers.filter((t) => t.status === "active").length}
         onEmergencyDisconnect={handleEmergencyDisconnect}
@@ -1078,7 +1080,13 @@ export function App() {
         {(remoteControlActive || scrcpyStatus?.running) && (
           <div className="remote-banner">
             <span>
-              ● Remote Screen Control Active ({scrcpyStatus?.running ? "Local scrcpy" : "WebRTC MediaProjection"})
+              {scrcpyStatus?.running
+                ? scrcpyStatus.videoStreamActive
+                  ? `● USB Mirror Streaming Active · ${scrcpyStatus.resolution ?? "VideoToolbox"}${
+                      typeof scrcpyStatus.fps === "number" ? ` @ ${scrcpyStatus.fps} FPS` : ""
+                    }`
+                  : `● Starting Local scrcpy Mirror (PID ${scrcpyStatus.pid ?? "N/A"}) · waiting for video stream…`
+                : "● Remote Screen Control Active (WebRTC MediaProjection)"}
             </span>
             <button type="button" className="btn btn-danger" onClick={handleEmergencyDisconnect}>
               Stop Now
@@ -1096,12 +1104,22 @@ export function App() {
                 {telemetry.batteryPercent}% {telemetry.isCharging ? "⚡" : ""}
               </span>
             )}
+            {adbDevices.some((d) => d.state === "device") && (
+              <span className="pill ok">USB ADB Ready</span>
+            )}
+            {scrcpyStatus?.running && (
+              <span className={`pill ${scrcpyStatus.videoStreamActive ? "ok" : "warn"}`}>
+                {scrcpyStatus.videoStreamActive
+                  ? `Mirror Live${typeof scrcpyStatus.fps === "number" ? ` · ${scrcpyStatus.fps} FPS` : ""}`
+                  : "Mirror Connecting…"}
+              </span>
+            )}
             <span className={`pill ${connected ? "ok" : "warn"}`}>
               {connected
-                ? `Connected · ${transportMode}`
+                ? `BridgeOS Auth · ${transportMode}`
                 : transportMode !== "disconnected"
                   ? `Transport Open (${transportMode}) · ${authFailureCode ?? authState}`
-                  : "Not Connected"}
+                  : "BridgeOS Session: Offline"}
             </span>
           </div>
         </header>
@@ -1246,6 +1264,7 @@ export function App() {
           {activeTab === "mirror" && (
             <MirrorPage
               connected={connected}
+              pairedCount={pairedDevices.length}
               transportMode={transportMode}
               adbDevices={adbDevices}
               scrcpyStatus={scrcpyStatus}
