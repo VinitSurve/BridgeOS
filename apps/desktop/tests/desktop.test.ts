@@ -16,6 +16,8 @@ import {
 } from "../src/services/h264Decoder";
 import { fitAspectBox } from "../src/pages/MirrorPage";
 import {
+  MIN_ANDROID_TOUCH_SLOP_ESCAPE_NORM,
+  TrackpadGestureArbitrator,
   clientToNormalizedCoords,
   computePinchPoints,
   computeScrollAnchor,
@@ -194,5 +196,118 @@ describe("@bridgeos/desktop", () => {
     expect(cornerPinch.y1).toBeGreaterThanOrEqual(0.04);
     expect(cornerPinch.x2).toBeLessThanOrEqual(0.96);
     expect(cornerPinch.y2).toBeLessThanOrEqual(0.96);
+  });
+
+  it("arbitrates single-finger tap and drag cleanly without regressions", () => {
+    const arb = new TrackpadGestureArbitrator();
+    const down = arb.onPointerDown(0.45, 0.6, 100);
+    expect(arb.state).toBe("ONE_FINGER_PENDING");
+    expect(down.commands).toEqual([{ kind: "single", action: "down", normX: 0.45, normY: 0.6 }]);
+
+    const up = arb.onPointerUp(0.451, 0.601, false, 150);
+    expect(up.suppressedTap).toBe(false);
+    expect(up.commands).toEqual([{ kind: "single", action: "up", normX: 0.45, normY: 0.6 }]);
+    expect(up.fadeDots?.[0]?.phase).toBe("release");
+    expect(arb.state).toBe("IDLE");
+
+    const d2 = arb.onPointerDown(0.5, 0.5, 500);
+    expect(d2.commands[0]?.action).toBe("down");
+    const m2 = arb.onPointerMove(0.5, 0.62, 530);
+    expect(arb.state).toBe("ONE_FINGER_DRAG");
+    expect(m2.commands).toEqual([{ kind: "single", action: "move", normX: 0.5, normY: 0.62 }]);
+    const u2 = arb.onPointerUp(0.5, 0.62, false, 580);
+    expect(u2.commands).toEqual([{ kind: "single", action: "up", normX: 0.5, normY: 0.62 }]);
+  });
+
+  it("prevents short two-finger scroll/swipe and post-gesture tap-to-click from ever generating an Android tap", () => {
+    const arb = new TrackpadGestureArbitrator();
+    // Sub-threshold noise (< 3.5px) must not emit UHID down at all
+    const noise = arb.onWheelScroll(0, 1.5, 0.5, 0.5, 220, 480, 1000);
+    expect(noise.commands).toEqual([]);
+    expect(noise.dots?.length).toBe(2);
+
+    // Small 4px vertical scroll commits, then ends -> must escape touchSlop before UP!
+    const s1 = arb.onWheelScroll(0, 4.0, 0.5, 0.5, 220, 480, 1016);
+    expect(arb.state).toBe("TWO_FINGER_SCROLL");
+    expect(s1.commands[0]).toEqual({ kind: "single", action: "down", normX: 0.5, normY: 0.5 });
+    expect(s1.dots?.length).toBe(2);
+
+    const end = arb.onWheelEnd(1110);
+    expect(arb.state).toBe("GESTURE_END");
+    expect(end.fadeDots?.every((d) => d.phase === "gesture_release")).toBe(true);
+    const upCmd = end.commands.find((c) => c.action === "up");
+    expect(upCmd).toBeDefined();
+    expect(Math.hypot((upCmd!.normX ?? 0.5) - 0.5, (upCmd!.normY ?? 0.5) - 0.5)).toBeGreaterThanOrEqual(
+      MIN_ANDROID_TOUCH_SLOP_ESCAPE_NORM - 0.001,
+    );
+
+    // Accidental tap-to-click pointerdown/pointerup within 280ms cooldown MUST be suppressed
+    const postTapDown = arb.onPointerDown(0.5, 0.5, 1200);
+    expect(postTapDown.suppressedTap).toBe(true);
+    expect(postTapDown.commands).toEqual([]);
+    const postTapUp = arb.onPointerUp(0.5, 0.5, false, 1215);
+    expect(postTapUp.commands).toEqual([]);
+
+    // Once cooldown expires (> 280ms), intentional single-finger tap works again
+    const realDown = arb.onPointerDown(0.5, 0.5, 1450);
+    expect(realDown.suppressedTap).toBe(false);
+    expect(realDown.commands).toEqual([{ kind: "single", action: "down", normX: 0.5, normY: 0.5 }]);
+    expect(arb.onPointerUp(0.5, 0.5, false, 1500).commands[0]?.action).toBe("up");
+
+    // Pre-commit noise followed by onWheelEnd clears buffered state cleanly so later taps work after cooldown
+    const arbNoise = new TrackpadGestureArbitrator();
+    arbNoise.onWheelScroll(0, 1.2, 0.5, 0.5, 220, 480, 100);
+    const noiseEnd = arbNoise.onWheelEnd(200);
+    expect(noiseEnd.commands).toEqual([]);
+    expect(arbNoise.onPointerDown(0.5, 0.5, 300).commands).toEqual([]);
+    expect(arbNoise.onPointerDown(0.5, 0.5, 600).commands[0]?.action).toBe("down");
+  });
+
+  it("never emits an unmoved re-anchor touch-down at scroll margin and blocks long momentum coast", () => {
+    const arb = new TrackpadGestureArbitrator();
+    // Scroll down near top margin: tick 1 moves 0.24 -> ~0.084, tick 2 hits 0.04 edge and triggers re-anchor lift
+    arb.onWheelScroll(0, 60, 0.5, 0.24, 220, 480, 2000);
+    const edge = arb.onWheelScroll(0, 80, 0.5, 0.5, 220, 480, 2016);
+    const actions = edge.commands.map((c) => c.action);
+    expect(actions[actions.length - 1]).toBe("up");
+    expect(actions.filter((a) => a === "down").length).toBe(0);
+
+    // Lifting fingers immediately after margin lift sends zero additional DOWN/UP
+    const end = arb.onWheelEnd(2110);
+    expect(end.commands).toEqual([]);
+
+    // Continuous decaying momentum ticks lasting > 400ms stay blocked without ghost taps
+    for (let t = 2130, dy = 14; t <= 2650; t += 40, dy = Math.max(1, dy * 0.8)) {
+      const m = arb.onWheelScroll(0, dy, 0.5, 0.5, 220, 480, t);
+      expect(m.commands).toEqual([]);
+    }
+  });
+
+  it("suppresses pending pointerdown tap when two-finger swipe or pinch interrupts", () => {
+    const arb = new TrackpadGestureArbitrator();
+    arb.onPointerDown(0.5, 0.5, 3000);
+    expect(arb.state).toBe("ONE_FINGER_PENDING");
+
+    // Two-finger horizontal swipe begins before pointerup -> absorbs contact cleanly into swipe
+    const sw = arb.onWheelScroll(-40, 0, 0.5, 0.5, 220, 480, 3012);
+    expect(arb.state).toBe("TWO_FINGER_SWIPE");
+    expect(sw.dots?.length).toBe(2);
+
+    // Late pointerup from the interrupted click MUST NOT tap
+    const lateUp = arb.onPointerUp(0.5, 0.5, false, 3030);
+    expect(lateUp.suppressedTap).toBe(true);
+    expect(lateUp.commands).toEqual([]);
+
+    const swEnd = arb.onWheelEnd(3130);
+    expect(swEnd.commands.some((c) => c.action === "up")).toBe(true);
+
+    // Pinch cleanly transitions and releases both slots with zero post-pinch tap
+    const p1 = arb.onPinchUpdate(0.5, 0.5, 0.14, 3500);
+    expect(arb.state).toBe("TWO_FINGER_PINCH");
+    expect(p1.commands[0]?.kind).toBe("multi");
+    expect(p1.dots?.length).toBe(2);
+    const pEnd = arb.onPinchEnd(3600);
+    expect(pEnd.commands[0]).toMatchObject({ kind: "multi", active1: false, active2: false });
+    expect(arb.onPointerDown(0.5, 0.5, 3680).commands).toEqual([]);
   });
 });

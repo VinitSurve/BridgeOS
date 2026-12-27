@@ -93,6 +93,9 @@ pub enum ScrcpyInputEvent {
     Nav {
         button: String,
     },
+    Batch {
+        events: Vec<ScrcpyInputEvent>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +160,7 @@ pub struct ScrcpyManager {
     video_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     child: Arc<Mutex<Option<Child>>>,
     control_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    input_lock: Arc<Mutex<()>>,
     active_scid: Arc<Mutex<Option<String>>>,
     target_serial: Arc<Mutex<Option<String>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -178,6 +182,7 @@ impl ScrcpyManager {
             video_tx,
             child: Arc::new(Mutex::new(None)),
             control_tx: Arc::new(Mutex::new(None)),
+            input_lock: Arc::new(Mutex::new(())),
             active_scid: Arc::new(Mutex::new(None)),
             target_serial: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(Vec::new())),
@@ -1386,6 +1391,9 @@ impl ScrcpyManager {
     }
 
     pub async fn send_input(&self, event: ScrcpyInputEvent) -> Result<(), String> {
+        // Strictly serialize all HID input dispatch so concurrent Tauri invokes
+        // can never reorder down -> move -> up sequences into phantom taps.
+        let _order_guard = self.input_lock.lock().await;
         let Some(ctx) = self.control_tx.lock().await.clone() else {
             return Err("Remote UHID control socket is not connected".to_string());
         };
@@ -1401,18 +1409,31 @@ impl ScrcpyManager {
         }
 
         match event {
+            ScrcpyInputEvent::Batch { events } => {
+                for ev in events {
+                    Self::send_single_input_ordered(&ctx, rot, ev).await?;
+                }
+                Ok(())
+            }
+            other => Self::send_single_input_ordered(&ctx, rot, other).await,
+        }
+    }
+
+    async fn send_single_input_ordered(
+        ctx: &mpsc::Sender<Vec<u8>>,
+        rot: u8,
+        event: ScrcpyInputEvent,
+    ) -> Result<(), String> {
+        match event {
+            ScrcpyInputEvent::Batch { .. } => {}
             ScrcpyInputEvent::Touch { action, norm_x, norm_y } => {
                 let (x, y) = Self::map_touch_coords(norm_x, norm_y, rot);
                 let active = action != "up";
                 let report = Self::build_mt_touch_report(active, x, y, false, 0, 0);
                 let pkt = Self::build_uhid_input(UHID_ID_TOUCH, &report);
-                if action == "down" || action == "up" {
-                    ctx.send(pkt)
-                        .await
-                        .map_err(|e| format!("UHID touch send error: {e}"))?;
-                } else {
-                    let _ = ctx.try_send(pkt);
-                }
+                ctx.send(pkt)
+                    .await
+                    .map_err(|e| format!("UHID touch send error: {e}"))?;
             }
             ScrcpyInputEvent::MultiTouch {
                 active1,
@@ -1426,13 +1447,9 @@ impl ScrcpyManager {
                 let (x2, y2) = Self::map_touch_coords(norm_x2, norm_y2, rot);
                 let report = Self::build_mt_touch_report(active1, x1, y1, active2, x2, y2);
                 let pkt = Self::build_uhid_input(UHID_ID_TOUCH, &report);
-                if !active1 && !active2 {
-                    ctx.send(pkt)
-                        .await
-                        .map_err(|e| format!("UHID multitouch release error: {e}"))?;
-                } else {
-                    let _ = ctx.try_send(pkt);
-                }
+                ctx.send(pkt)
+                    .await
+                    .map_err(|e| format!("UHID multitouch send error: {e}"))?;
             }
             ScrcpyInputEvent::Wheel { delta_y } => {
                 let step = delta_y.clamp(-127, 127) as i8;
@@ -1596,6 +1613,15 @@ mod tests {
 
         let release = ScrcpyManager::build_mt_touch_report(false, 12000, 16000, false, 20000, 16000);
         assert_eq!(release[12], 0);
+
+        let batch: ScrcpyInputEvent = serde_json::from_str(
+            r#"{"kind":"batch","events":[{"kind":"touch","action":"down","normX":0.5,"normY":0.5},{"kind":"touch","action":"up","normX":0.5,"normY":0.55}]}"#,
+        )
+        .expect("batch input deserializes");
+        match batch {
+            ScrcpyInputEvent::Batch { events } => assert_eq!(events.len(), 2),
+            _ => panic!("expected batch"),
+        }
     }
 
     #[test]

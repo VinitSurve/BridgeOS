@@ -97,7 +97,8 @@ export type ScrcpyInputEvent =
       meta?: boolean;
     }
   | { kind: "text"; text: string }
-  | { kind: "nav"; button: "home" | "back" | "recents" | "notifications" | "power" };
+  | { kind: "nav"; button: "home" | "back" | "recents" | "notifications" | "power" }
+  | { kind: "batch"; events: ScrcpyInputEvent[] };
 
 export function formatTelemetryMetric(
   value: number | string | null | undefined,

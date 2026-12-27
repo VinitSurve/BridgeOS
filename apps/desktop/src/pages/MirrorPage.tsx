@@ -19,19 +19,16 @@ import {
 import type { MirrorDiagnostics, TransportMode } from "@bridgeos/shared-types";
 import type { RemoteInputEvent } from "@bridgeos/protocol";
 import {
+  TrackpadGestureArbitrator,
   clientToNormalizedCoords,
-  computePinchPoints,
-  computeScrollAnchor,
-  computeTouchScrollStep,
-  isTrailingMomentumTick,
-  shouldEmitDragMove,
+  type ArbitratorResult,
   type VisualTouchDot,
-  type WheelScrollGestureState,
 } from "../services/trackpadGestures";
 import {
   desktopApi,
   formatTelemetryMetric,
   type AdbDeviceInfo,
+  type ScrcpyInputEvent,
   type ScrcpyStatus,
 } from "../services/bridgeClient";
 import type { H264DecoderMetrics } from "../services/h264Decoder";
@@ -167,38 +164,15 @@ export function MirrorPage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const onAttachCanvasRef = useRef(onAttachCanvas);
   onAttachCanvasRef.current = onAttachCanvas;
-  const pointerDownRef = useRef(false);
-  const downAnchorRef = useRef<{ normX: number; normY: number; dragged: boolean }>({
-    normX: 0.5,
-    normY: 0.5,
-    dragged: false,
-  });
   const lastCursorNormRef = useRef<{ normX: number; normY: number }>({ normX: 0.5, normY: 0.5 });
+  const arbitratorRef = useRef<TrackpadGestureArbitrator>(new TrackpadGestureArbitrator());
+  const ipcChainRef = useRef<Promise<void>>(Promise.resolve());
+  const lastMoveIpcMsRef = useRef(0);
+  const pinchWheelSpreadRef = useRef(0.14);
   const longPressTimerRef = useRef<number | null>(null);
+  const scrollEndTimerRef = useRef<number | null>(null);
+  const pinchEndTimerRef = useRef<number | null>(null);
   const releaseFadeTimerRef = useRef<number | null>(null);
-  const lastMoveSentRef = useRef(0);
-  const scrollTouchStateRef = useRef<WheelScrollGestureState & { releaseTimer: number | null }>({
-    phase: "idle",
-    fingerX: 0.5,
-    fingerY: 0.5,
-    prevMag: 0,
-    peakMag: 0,
-    lastEndedAt: 0,
-    releaseTimer: null,
-  });
-  const pinchStateRef = useRef<{
-    active: boolean;
-    cx: number;
-    cy: number;
-    spread: number;
-    releaseTimer: number | null;
-  }>({
-    active: false,
-    cx: 0.5,
-    cy: 0.5,
-    spread: 0.14,
-    releaseTimer: null,
-  });
   const wheelAccumRef = useRef<{ dx: number; dy: number; normX: number; normY: number; timer: number | null }>({
     dx: 0,
     dy: 0,
@@ -285,14 +259,19 @@ export function MirrorPage({
   }, []);
 
   const fadeOutTouchDots = useCallback((dots: VisualTouchDot[]) => {
-    setVisualTouches(dots.map((d) => ({ ...d, phase: "release" as const })));
+    setVisualTouches(
+      dots.map((d) => ({
+        ...d,
+        phase: d.phase === "gesture_release" ? "gesture_release" : "release",
+      })),
+    );
     if (releaseFadeTimerRef.current !== null) {
       clearTimeout(releaseFadeTimerRef.current);
     }
     releaseFadeTimerRef.current = window.setTimeout(() => {
       setVisualTouches([]);
       releaseFadeTimerRef.current = null;
-    }, 180);
+    }, 160);
   }, []);
 
   const sendSingleTouch = useCallback(
@@ -307,52 +286,112 @@ export function MirrorPage({
     [canSendInput, onSendRemoteInput, scrcpyActive],
   );
 
+  const applyArbitratorResult = useCallback(
+    (res: ArbitratorResult) => {
+      if (res.cancelLongPressTimer && longPressTimerRef.current !== null) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+
+      const scrcpyEvents: ScrcpyInputEvent[] = [];
+      for (const cmd of res.commands) {
+        if (cmd.kind === "single" && cmd.action && cmd.normX !== undefined && cmd.normY !== undefined) {
+          if (scrcpyActive) {
+            scrcpyEvents.push({
+              kind: "touch",
+              action: cmd.action,
+              normX: cmd.normX,
+              normY: cmd.normY,
+            });
+          } else {
+            sendSingleTouch(cmd.action, cmd.normX, cmd.normY);
+          }
+        } else if (cmd.kind === "multi" && scrcpyActive) {
+          scrcpyEvents.push({
+            kind: "multi_touch",
+            active1: Boolean(cmd.active1),
+            normX1: cmd.normX1 ?? 0.5,
+            normY1: cmd.normY1 ?? 0.5,
+            active2: Boolean(cmd.active2),
+            normX2: cmd.normX2 ?? 0.5,
+            normY2: cmd.normY2 ?? 0.5,
+          });
+        }
+      }
+
+      const firstEvent = scrcpyEvents[0];
+      if (firstEvent && canSendInput && scrcpyActive) {
+        const isPureMove =
+          scrcpyEvents.length === 1 &&
+          res.dots?.[0]?.phase !== "down" &&
+          ((firstEvent.kind === "touch" && firstEvent.action === "move") ||
+            (firstEvent.kind === "multi_touch" && (firstEvent.active1 || firstEvent.active2)));
+        const now = performance.now();
+        if (isPureMove && now - lastMoveIpcMsRef.current < 8) {
+          // Skip intermediate high-frequency move IPC while arbitrator state stays exact for release
+        } else {
+          if (isPureMove) {
+            lastMoveIpcMsRef.current = now;
+          }
+          const payload: ScrcpyInputEvent =
+            scrcpyEvents.length === 1
+              ? firstEvent
+              : { kind: "batch", events: scrcpyEvents };
+          ipcChainRef.current = ipcChainRef.current
+            .then(() => desktopApi.sendScrcpyInput(payload))
+            .catch(() => {});
+        }
+      }
+
+      if (res.dots) {
+        showTouchDots(res.dots);
+      } else if (res.fadeDots) {
+        fadeOutTouchDots(res.fadeDots);
+      }
+
+      if (res.startLongPressTimer) {
+        if (longPressTimerRef.current !== null) clearTimeout(longPressTimerRef.current);
+        const startPt = res.dots?.[0];
+        if (startPt) {
+          longPressTimerRef.current = window.setTimeout(() => {
+            if (arbitratorRef.current.state === "ONE_FINGER_PENDING") {
+              showTouchDots([{ id: 0, normX: startPt.normX, normY: startPt.normY, phase: "longpress" }]);
+            }
+          }, 420);
+        }
+      }
+
+      if (res.scheduleScrollEndMs !== undefined) {
+        if (scrollEndTimerRef.current !== null) clearTimeout(scrollEndTimerRef.current);
+        scrollEndTimerRef.current = window.setTimeout(() => {
+          scrollEndTimerRef.current = null;
+          applyArbitratorResult(arbitratorRef.current.onWheelEnd(performance.now()));
+        }, res.scheduleScrollEndMs);
+      }
+
+      if (res.schedulePinchEndMs !== undefined) {
+        if (pinchEndTimerRef.current !== null) clearTimeout(pinchEndTimerRef.current);
+        pinchEndTimerRef.current = window.setTimeout(() => {
+          pinchEndTimerRef.current = null;
+          applyArbitratorResult(arbitratorRef.current.onPinchEnd(performance.now()));
+        }, res.schedulePinchEndMs);
+      }
+    },
+    [fadeOutTouchDots, scrcpyActive, sendSingleTouch, showTouchDots],
+  );
+
   // Guaranteed release handler so no touch ever stays stuck if window blurs or pointer leaves
   const forceReleaseAllTouches = useCallback(() => {
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
+    if (scrollEndTimerRef.current !== null) {
+      clearTimeout(scrollEndTimerRef.current);
+      scrollEndTimerRef.current = null;
     }
-    if (pointerDownRef.current) {
-      pointerDownRef.current = false;
-      const last = downAnchorRef.current.dragged ? lastCursorNormRef.current : downAnchorRef.current;
-      sendSingleTouch("up", last.normX, last.normY);
-      fadeOutTouchDots([{ id: 0, normX: last.normX, normY: last.normY, phase: "release" }]);
+    if (pinchEndTimerRef.current !== null) {
+      clearTimeout(pinchEndTimerRef.current);
+      pinchEndTimerRef.current = null;
     }
-    const st = scrollTouchStateRef.current;
-    if (st.releaseTimer !== null) {
-      clearTimeout(st.releaseTimer);
-      st.releaseTimer = null;
-    }
-    if (st.phase === "active") {
-      sendSingleTouch("up", st.fingerX, st.fingerY);
-      st.phase = "cooldown";
-      st.lastEndedAt = performance.now();
-      fadeOutTouchDots([{ id: 0, normX: st.fingerX, normY: st.fingerY, phase: "release" }]);
-    }
-    const ps = pinchStateRef.current;
-    if (ps.releaseTimer !== null) {
-      clearTimeout(ps.releaseTimer);
-      ps.releaseTimer = null;
-    }
-    if (ps.active) {
-      ps.active = false;
-      if (scrcpyActive) {
-        desktopApi
-          .sendScrcpyInput({
-            kind: "multi_touch",
-            active1: false,
-            normX1: 0.5,
-            normY1: 0.5,
-            active2: false,
-            normX2: 0.5,
-            normY2: 0.5,
-          })
-          .catch(() => {});
-      }
-      setVisualTouches([]);
-    }
-  }, [fadeOutTouchDots, scrcpyActive, sendSingleTouch]);
+    applyArbitratorResult(arbitratorRef.current.resetHard(performance.now()));
+  }, [applyArbitratorResult]);
 
   useEffect(() => {
     const onBlur = () => forceReleaseAllTouches();
@@ -363,102 +402,37 @@ export function MirrorPage({
     };
   }, [forceReleaseAllTouches]);
 
-  // Native non-passive wheel & WKWebView gesture handlers for fluid 2-finger trackpad scroll, swipe & pinch
+  // Native non-passive wheel & WKWebView gesture handlers routed cleanly through TrackpadGestureArbitrator
   useEffect(() => {
     const box = displayBoxRef.current;
     if (!box) return;
-
-    const releaseWheelTouch = () => {
-      const st = scrollTouchStateRef.current;
-      if (st.releaseTimer !== null) {
-        clearTimeout(st.releaseTimer);
-        st.releaseTimer = null;
-      }
-      if (st.phase === "active") {
-        sendSingleTouch("up", st.fingerX, st.fingerY);
-        st.phase = "cooldown";
-        st.lastEndedAt = performance.now();
-        fadeOutTouchDots([{ id: 0, normX: st.fingerX, normY: st.fingerY, phase: "release" }]);
-      }
-    };
-
-    const releasePinch = () => {
-      const ps = pinchStateRef.current;
-      if (ps.releaseTimer !== null) {
-        clearTimeout(ps.releaseTimer);
-        ps.releaseTimer = null;
-      }
-      if (ps.active) {
-        ps.active = false;
-        const pts = computePinchPoints(ps.cx, ps.cy, ps.spread);
-        if (scrcpyActive) {
-          desktopApi
-            .sendScrcpyInput({
-              kind: "multi_touch",
-              active1: false,
-              normX1: pts.x1,
-              normY1: pts.y1,
-              active2: false,
-              normX2: pts.x2,
-              normY2: pts.y2,
-            })
-            .catch(() => {});
-        }
-        fadeOutTouchDots([
-          { id: 1, normX: pts.x1, normY: pts.y1, phase: "release" },
-          { id: 2, normX: pts.x2, normY: pts.y2, phase: "release" },
-        ]);
-      }
-    };
 
     const onWheelNative = (e: WheelEvent) => {
       if (!activeStreamRunning || !canSendInput) return;
       e.preventDefault();
 
+      const now = performance.now();
       const rect = box.getBoundingClientRect();
       const cursor = clientToNormalizedCoords(e.clientX, e.clientY, rect);
       lastCursorNormRef.current = cursor;
 
       // Trackpad Pinch-to-Zoom arrives as ctrlKey + wheel in Chromium/WKWebView
       if (e.ctrlKey && scrcpyActive && interactionMode === "touch") {
-        const ps = pinchStateRef.current;
-        if (!ps.active) {
-          ps.active = true;
-          ps.cx = cursor.normX;
-          ps.cy = cursor.normY;
-          ps.spread = e.deltaY < 0 ? 0.06 : 0.28;
-          const initPts = computePinchPoints(ps.cx, ps.cy, ps.spread);
-          desktopApi
-            .sendScrcpyInput({
-              kind: "multi_touch",
-              active1: true,
-              normX1: initPts.x1,
-              normY1: initPts.y1,
-              active2: true,
-              normX2: initPts.x2,
-              normY2: initPts.y2,
-            })
-            .catch(() => {});
+        if (arbitratorRef.current.state !== "TWO_FINGER_PINCH") {
+          pinchWheelSpreadRef.current = e.deltaY < 0 ? 0.06 : 0.28;
         }
-        ps.spread = Math.min(0.36, Math.max(0.035, ps.spread - e.deltaY * 0.0022));
-        const pts = computePinchPoints(ps.cx, ps.cy, ps.spread);
-        desktopApi
-          .sendScrcpyInput({
-            kind: "multi_touch",
-            active1: true,
-            normX1: pts.x1,
-            normY1: pts.y1,
-            active2: true,
-            normX2: pts.x2,
-            normY2: pts.y2,
-          })
-          .catch(() => {});
-        showTouchDots([
-          { id: 1, normX: pts.x1, normY: pts.y1, phase: "move" },
-          { id: 2, normX: pts.x2, normY: pts.y2, phase: "move" },
-        ]);
-        if (ps.releaseTimer !== null) clearTimeout(ps.releaseTimer);
-        ps.releaseTimer = window.setTimeout(releasePinch, 110);
+        pinchWheelSpreadRef.current = Math.min(
+          0.36,
+          Math.max(0.035, pinchWheelSpreadRef.current - e.deltaY * 0.0022),
+        );
+        applyArbitratorResult(
+          arbitratorRef.current.onPinchUpdate(
+            cursor.normX,
+            cursor.normY,
+            pinchWheelSpreadRef.current,
+            now,
+          ),
+        );
         return;
       }
 
@@ -473,53 +447,17 @@ export function MirrorPage({
 
       // Trackpad / Touch Mode: two-finger trackpad scroll & swipe via UHID Multi-Touch digitizer
       if (scrcpyActive && interactionMode === "touch") {
-        const now = performance.now();
-        const st = scrollTouchStateRef.current;
-        if (isTrailingMomentumTick(st, e.deltaX, e.deltaY, now)) {
-          st.prevMag = Math.hypot(e.deltaX, e.deltaY);
-          return;
-        }
-        const mag = Math.hypot(e.deltaX, e.deltaY);
-        if (mag < 0.4) return;
-
-        if (st.phase !== "active") {
-          const anchor = computeScrollAnchor(cursor.normX, cursor.normY, e.deltaX, e.deltaY);
-          st.phase = "active";
-          st.fingerX = anchor.x;
-          st.fingerY = anchor.y;
-          st.peakMag = mag;
-          st.prevMag = mag;
-          sendSingleTouch("down", st.fingerX, st.fingerY);
-          showTouchDots([{ id: 0, normX: st.fingerX, normY: st.fingerY, phase: "down" }]);
-        }
-
-        const step = computeTouchScrollStep(
-          st.fingerX,
-          st.fingerY,
-          e.deltaX,
-          e.deltaY,
-          rect.width,
-          rect.height,
-          1.25,
+        applyArbitratorResult(
+          arbitratorRef.current.onWheelScroll(
+            e.deltaX,
+            e.deltaY,
+            cursor.normX,
+            cursor.normY,
+            rect.width,
+            rect.height,
+            now,
+          ),
         );
-        if (step.needsReanchor) {
-          sendSingleTouch("up", st.fingerX, st.fingerY);
-          const reAnchor = computeScrollAnchor(cursor.normX, cursor.normY, e.deltaX, e.deltaY);
-          st.fingerX = reAnchor.x;
-          st.fingerY = reAnchor.y;
-          sendSingleTouch("down", st.fingerX, st.fingerY);
-        } else {
-          st.fingerX = step.nextX;
-          st.fingerY = step.nextY;
-          sendSingleTouch("move", st.fingerX, st.fingerY);
-        }
-
-        st.prevMag = mag;
-        st.peakMag = Math.max(st.peakMag, mag);
-        showTouchDots([{ id: 0, normX: st.fingerX, normY: st.fingerY, phase: "move" }]);
-
-        if (st.releaseTimer !== null) clearTimeout(st.releaseTimer);
-        st.releaseTimer = window.setTimeout(releaseWheelTouch, 95);
         return;
       }
 
@@ -546,7 +484,7 @@ export function MirrorPage({
               deltaY,
             });
           }
-          fadeOutTouchDots([{ id: 0, normX: acc.normX, normY: acc.normY, phase: "release" }]);
+          fadeOutTouchDots([{ id: 0, normX: acc.normX, normY: acc.normY, phase: "gesture_release" }]);
         }, 210);
       }
     };
@@ -562,67 +500,37 @@ export function MirrorPage({
         typeof e.clientX === "number" && typeof e.clientY === "number"
           ? clientToNormalizedCoords(e.clientX, e.clientY, rect)
           : lastCursorNormRef.current;
-      const ps = pinchStateRef.current;
-      if (ps.releaseTimer !== null) {
-        clearTimeout(ps.releaseTimer);
-        ps.releaseTimer = null;
-      }
-      ps.active = true;
-      ps.cx = cursor.normX;
-      ps.cy = cursor.normY;
-      ps.spread = 0.14;
-      const pts = computePinchPoints(ps.cx, ps.cy, ps.spread);
-      desktopApi
-        .sendScrcpyInput({
-          kind: "multi_touch",
-          active1: true,
-          normX1: pts.x1,
-          normY1: pts.y1,
-          active2: true,
-          normX2: pts.x2,
-          normY2: pts.y2,
-        })
-        .catch(() => {});
-      showTouchDots([
-        { id: 1, normX: pts.x1, normY: pts.y1, phase: "down" },
-        { id: 2, normX: pts.x2, normY: pts.y2, phase: "down" },
-      ]);
+      applyArbitratorResult(
+        arbitratorRef.current.onPinchUpdate(cursor.normX, cursor.normY, 0.14, performance.now()),
+      );
     };
 
     const onWebKitGestureChange = (raw: Event) => {
       raw.preventDefault();
       if (!activeStreamRunning || !canSendInput || !scrcpyActive || interactionMode !== "touch") return;
       const e = raw as WebKitGestureEvent;
-      const ps = pinchStateRef.current;
-      if (!ps.active) {
-        onWebKitGestureStart(raw);
-        return;
-      }
-      const nextSpread = Math.min(0.36, Math.max(0.035, 0.14 * (e.scale ?? 1)));
-      ps.spread = nextSpread;
-      const pts = computePinchPoints(ps.cx, ps.cy, nextSpread);
-      desktopApi
-        .sendScrcpyInput({
-          kind: "multi_touch",
-          active1: true,
-          normX1: pts.x1,
-          normY1: pts.y1,
-          active2: true,
-          normX2: pts.x2,
-          normY2: pts.y2,
-        })
-        .catch(() => {});
-      showTouchDots([
-        { id: 1, normX: pts.x1, normY: pts.y1, phase: "move" },
-        { id: 2, normX: pts.x2, normY: pts.y2, phase: "move" },
-      ]);
-      if (ps.releaseTimer !== null) clearTimeout(ps.releaseTimer);
-      ps.releaseTimer = window.setTimeout(releasePinch, 130);
+      const rect = box.getBoundingClientRect();
+      const cursor =
+        typeof e.clientX === "number" && typeof e.clientY === "number"
+          ? clientToNormalizedCoords(e.clientX, e.clientY, rect)
+          : lastCursorNormRef.current;
+      applyArbitratorResult(
+        arbitratorRef.current.onPinchUpdate(
+          cursor.normX,
+          cursor.normY,
+          0.14 * (e.scale ?? 1),
+          performance.now(),
+        ),
+      );
     };
 
     const onWebKitGestureEnd = (raw: Event) => {
       raw.preventDefault();
-      releasePinch();
+      if (pinchEndTimerRef.current !== null) {
+        clearTimeout(pinchEndTimerRef.current);
+        pinchEndTimerRef.current = null;
+      }
+      applyArbitratorResult(arbitratorRef.current.onPinchEnd(performance.now()));
     };
 
     box.addEventListener("wheel", onWheelNative, { passive: false });
@@ -637,21 +545,24 @@ export function MirrorPage({
     };
   }, [
     activeStreamRunning,
+    applyArbitratorResult,
     canSendInput,
     fadeOutTouchDots,
     interactionMode,
     onSendRemoteInput,
     scrcpyActive,
-    sendSingleTouch,
     showTouchDots,
   ]);
 
   const handleBoxPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!activeStreamRunning || !canSendInput) return;
     stageRef.current?.focus({ preventScroll: true });
+    const now = performance.now();
     if (e.button === 2) {
       e.preventDefault();
-      sendNav("back");
+      if (!arbitratorRef.current.isTapSuppressed(now)) {
+        sendNav("back");
+      }
       return;
     }
     if (e.button !== 0) return;
@@ -659,62 +570,26 @@ export function MirrorPage({
     const rect = e.currentTarget.getBoundingClientRect();
     const { normX, normY } = clientToNormalizedCoords(e.clientX, e.clientY, rect);
     lastCursorNormRef.current = { normX, normY };
-    downAnchorRef.current = { normX, normY, dragged: false };
-    pointerDownRef.current = true;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore if capture unsupported
-    }
-
-    sendSingleTouch("down", normX, normY);
-    showTouchDots([{ id: 0, normX, normY, phase: "down" }]);
-
-    if (longPressTimerRef.current !== null) clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = window.setTimeout(() => {
-      if (pointerDownRef.current && !downAnchorRef.current.dragged) {
-        showTouchDots([
-          {
-            id: 0,
-            normX: downAnchorRef.current.normX,
-            normY: downAnchorRef.current.normY,
-            phase: "longpress",
-          },
-        ]);
+    const res = arbitratorRef.current.onPointerDown(normX, normY, now);
+    if (!res.suppressedTap) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if capture unsupported
       }
-    }, 420);
+    }
+    applyArbitratorResult(res);
   };
 
   const handleBoxPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const { normX, normY } = clientToNormalizedCoords(e.clientX, e.clientY, rect);
     lastCursorNormRef.current = { normX, normY };
-    if (!pointerDownRef.current || !canSendInput) return;
-
-    const anchor = downAnchorRef.current;
-    if (!shouldEmitDragMove(anchor.normX, anchor.normY, normX, normY, anchor.dragged)) {
-      return;
-    }
-    anchor.dragged = true;
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-
-    const now = performance.now();
-    if (now - lastMoveSentRef.current < 8) return;
-    lastMoveSentRef.current = now;
-    sendSingleTouch("move", normX, normY);
-    showTouchDots([{ id: 0, normX, normY, phase: "move" }]);
+    if (!canSendInput) return;
+    applyArbitratorResult(arbitratorRef.current.onPointerMove(normX, normY, performance.now()));
   };
 
   const handleBoxPointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!pointerDownRef.current) return;
-    pointerDownRef.current = false;
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -723,11 +598,10 @@ export function MirrorPage({
       // ignore
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const { normX, normY } = downAnchorRef.current.dragged
-      ? clientToNormalizedCoords(e.clientX, e.clientY, rect)
-      : downAnchorRef.current;
-    sendSingleTouch("up", normX, normY);
-    fadeOutTouchDots([{ id: 0, normX, normY, phase: "release" }]);
+    const { normX, normY } = clientToNormalizedCoords(e.clientX, e.clientY, rect);
+    applyArbitratorResult(
+      arbitratorRef.current.onPointerUp(normX, normY, e.type === "pointercancel", performance.now()),
+    );
   };
 
   const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1128,6 +1002,10 @@ export function MirrorPage({
               onPointerMove={handleBoxPointerMove}
               onPointerUp={handleBoxPointerUpOrCancel}
               onPointerCancel={handleBoxPointerUpOrCancel}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
               onContextMenu={(e) => e.preventDefault()}
               style={{
                 width: fitted.width,
@@ -1180,9 +1058,19 @@ export function MirrorPage({
 
               {/* Translucent Visual Touch & Multi-Touch Indicator aligned strictly to mapped Android coords */}
               {visualTouches.map((dot) => {
-                const isRelease = dot.phase === "release";
+                const isTapRelease = dot.phase === "release";
+                const isGestureRelease = dot.phase === "gesture_release";
+                const isRelease = isTapRelease || isGestureRelease;
                 const isLongPress = dot.phase === "longpress";
-                const scale = isRelease ? 1.45 : isLongPress ? 1.32 : dot.phase === "down" ? 0.94 : 1.08;
+                const scale = isTapRelease
+                  ? 1.45
+                  : isGestureRelease
+                    ? 0.85
+                    : isLongPress
+                      ? 1.32
+                      : dot.phase === "down"
+                        ? 0.94
+                        : 1.08;
                 return (
                   <div
                     key={dot.id}
