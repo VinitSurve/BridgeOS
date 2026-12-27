@@ -48,13 +48,16 @@ class BridgeAccessibilityService : AccessibilityService() {
     private var lastX: Float = 0f
     private var lastY: Float = 0f
     private var strokeStartMs: Long = 0L
+    private val gestureInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val gestureCallback = object : GestureResultCallback() {
         override fun onCompleted(gestureDescription: GestureDescription?) {
+            gestureInFlight.set(false)
             gesturesCompleted.incrementAndGet()
         }
 
         override fun onCancelled(gestureDescription: GestureDescription?) {
+            gestureInFlight.set(false)
             val count = gesturesCancelled.incrementAndGet()
             Log.w(TAG, "Accessibility gesture cancelled (totalCancelled=$count)")
         }
@@ -117,11 +120,14 @@ class BridgeAccessibilityService : AccessibilityService() {
                         )
                         activeStrokePath = null
                         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
-                        dispatchGesture(
+                        gestureInFlight.set(true)
+                        val ok = dispatchGesture(
                             GestureDescription.Builder().addStroke(stroke).build(),
                             gestureCallback,
                             null,
                         )
+                        if (!ok) gestureInFlight.set(false)
+                        ok
                     }
                     "cancel" -> {
                         activeStrokePath = null
@@ -131,6 +137,9 @@ class BridgeAccessibilityService : AccessibilityService() {
                 }
             }
             "scroll" -> {
+                if (gestureInFlight.get()) {
+                    return true // Drop redundant scroll instead of cancelling running swipe
+                }
                 val nx = (RemoteInputSanitizer.clampNorm(payload.optDouble("normX", 0.5)) * width)
                     .coerceIn(10f, width - 10f)
                 val ny = (RemoteInputSanitizer.clampNorm(payload.optDouble("normY", 0.5)) * height)
@@ -143,12 +152,15 @@ class BridgeAccessibilityService : AccessibilityService() {
                     moveTo(nx, ny)
                     lineTo(endX, endY)
                 }
-                val stroke = GestureDescription.StrokeDescription(path, 0L, 180L)
-                dispatchGesture(
+                val stroke = GestureDescription.StrokeDescription(path, 0L, 120L)
+                gestureInFlight.set(true)
+                val ok = dispatchGesture(
                     GestureDescription.Builder().addStroke(stroke).build(),
                     gestureCallback,
                     null,
                 )
+                if (!ok) gestureInFlight.set(false)
+                ok
             }
             "nav" -> {
                 when (payload.optString("button")) {

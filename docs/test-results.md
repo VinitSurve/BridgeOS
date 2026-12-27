@@ -13,10 +13,10 @@ Recorded on **2026-12-27** using:
 | Shared Protocol + Cross-Platform Vector Interop | `pnpm --filter @bridgeos/protocol test` | **PASS** (7/7 tests across `protocol.test.ts` & `cross_platform.test.ts`) |
 | Cloudflare Worker Unit Tests | `pnpm --filter @bridgeos/worker test` | **PASS** (4/4 tests) |
 | Desktop UI, Auth-State, Aspect-Fit & H.264 Decoder Tests | `pnpm --filter @bridgeos/desktop test` | **PASS** (6/6 tests) |
-| Rust Canonical JSON & Identity Unit Tests | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | **PASS** (2/2 tests, incl. `rust_canonical_json_matches_cross_platform_vector`) |
+| Rust Canonical JSON, Identity & `scrcpy` Telemetry Parser Tests | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | **PASS** (3/3 tests, incl. `parses_scrcpy_fps_skip_and_videotoolbox_resolution_logs`) |
 | Android JVM Unit Tests | `cd apps/android && ./gradlew testDebugUnitTest` | **PASS** (11/11 tests: 6 `CrossPlatformPairingTest` + 5 `ProtocolAndCryptoTest`) |
 | Android Lint & Release Build | `cd apps/android && ./gradlew lintDebug assembleDebug assembleRelease` | **PASS** (0 errors) |
-| Secret Scan | `gitleaks detect --source .` | **PASS** (0 leaks across 884.54 KB) |
+| Secret Scan | `gitleaks detect --source .` | **PASS** (0 leaks across 924.86 KB) |
 
 ## 2. QR Pairing Root-Cause Findings & Protocol Interop Verification
 
@@ -27,17 +27,17 @@ Recorded on **2026-12-27** using:
 
 ## 3. macOS Desktop Runtime & Crash Verification
 
-- **Build & Sign**: `pnpm --filter @bridgeos/desktop tauri build --bundles app,dmg` produced `BridgeOS.app` (`13.20 MiB`) and `BridgeOS_1.0.0_aarch64.dmg` (`3.87 MiB`), ad-hoc signed.
+- **Build & Sign**: `pnpm --filter @bridgeos/desktop tauri build --bundles app,dmg` produced `BridgeOS.app` (`13.27 MiB`) and `BridgeOS_1.0.0_aarch64.dmg` (`3.91 MiB`), ad-hoc signed.
 - **Startup Verification (`./scripts/macos-smoke.sh`)**:
-  - Direct Terminal launch (`PID 34471`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - LaunchServices `open -n` (`PID 35703`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
-  - Finder AppleEvent `osascript` (`PID 37258`): Alive, bound `TCP *:28184 (LISTEN)`, `TCP 127.0.0.1:53031 (LISTEN)` (loopback video WebSocket), and `UDP *:28185`, **0 new crash reports** in `~/Library/Logs/DiagnosticReports/`.
+  - Direct Terminal launch (`PID 24995`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - LaunchServices `open -n` (`PID 26154`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`.
+  - Finder AppleEvent `osascript` (`PID 27672`): Alive, bound `TCP *:28184 (LISTEN)` and `UDP *:28185`, **0 new crash reports** in `~/Library/Logs/DiagnosticReports/`.
 
-## 4. Real Hardware Verification & Bottleneck Audit (Redmi 10 Prime `124c3bf00603` + MacBook Air)
+## 4. Real Hardware Benchmarks: Custom Pipeline vs `scrcpy 5.2` (Redmi 10 Prime + MacBook Air)
 
-| Check | Result |
-| --- | --- |
-| End-to-End QR Pairing & USB Authentication | **PASS** — Portrait QR scanner (`ScanOptions.QR_CODE`) scanned Mac QR, completed `pair.accept`/`pair.confirm`, saved `paired_devices.json` (`Xiaomi 22011119TI`, `A1:8D:7F:8F:F8:82:E7:0A:67:CA:47:F4:A7:A0:5F:2E`), connected USB tunnel `127.0.0.1:28183`, completed mutual ECDSA `auth.challenge`/`auth.response`, and displayed live telemetry (`60% ⚡`, `94% used`, `192.168.0.101`). |
-| Pipeline Bottleneck Audit (`13:53` Hardware Logcat) | **DIAGNOSED & FIXED** — Real device `logcat` captured `c2.mtk.avc.encoder 480x1072@30fps` (`output num 930`), spurious keyframe-request loop (`coding.request-sync-frame`), and `:28183` `code=1006` backpressure stall. Fixed via short-edge resolution scaling (`720x1600`), self-contained `SPS+PPS+IDR` keyframes, `KEY_REPEAT_PREVIOUS_FRAME_AFTER`, bounded queues on Android & Rust, dedicated `127.0.0.1` loopback binary WebSocket, FIFO input execution, and `ResizeObserver` viewport fitting. |
-| Accessibility Service & App Reinstall | **PASS** — `dev.bridgeos.app/.mirror.BridgeAccessibilityService` verified active in `enabled_accessibility_services`; updated `app-debug.apk` installed cleanly with `Success`. |
-| Live Optimized Mirroring & Interactive Stress Test | **PENDING USER APPROVAL TAP** — Both updated apps running side-by-side (`PID 37258` & `MainActivity`); ready for user click **Start Live Mirror** + **Start now** (`MediaProjection`) to record live 10-minute stability, FPS, latency, CPU & RAM measurements. |
+| Metric / Stage | Custom (`MediaProjection` + WebCodecs + Accessibility) | `scrcpy 5.2` USB (`Metal + VideoToolbox + UHID`) |
+| --- | --- | --- |
+| **Live Animated Benchmark (`720x1600`, Chrome 60fps test)** | `14:02` run (`MainActivity`): `CCodecBufferChannel n 7 / 3.3s` (~2 FPS static), `AccessibilityService` cancelled **62/62** rapid scroll gestures (`65ms` wheel vs `180ms` swipe) | `14:06–14:07` active animation: **`28–31 FPS`** (`30fps` cap, `1.9%` Mac CPU, `68.3 MB` RSS); **`37–41 FPS`** (`60fps` cap, `9.2%` Mac CPU, `90.6 MB` RSS, `VideoToolbox` `720x1600`, `145–153 MB/s` server push) |
+| **Input Mechanism on MIUI 14 (`persist.security.adbinput=0`)** | Accessibility `dispatchGesture` (`INJECT_EVENTS` blocked for shell, blind drag until `up`, `62` scroll cancellations prior to `210ms` cooldown fix) | `/dev/uhid` (`crw-rw---- uhid:uhid`) kernel virtual mouse & keyboard works immediately without requiring MIUI `persist.security.adbinput=1` |
+| **Architecture Decision** | Retained for cross-network WebRTC + fixed `isTcpNoDelay=true`, `KEY_MAX_B_FRAMES=0`, `210ms` scroll coalescing & `gestureInFlight` guard | **Promoted to Primary USB/LAN Engine** in `scrcpy_mgr.rs` & `MirrorPage.tsx` with auto `UHID`/`SDK` detection, short-edge scaling, live FPS/CPU/RAM telemetry, docked positioning, and BridgeOS nav buttons |
+| **Updated APK Install Status** | Built `app-debug.apk` & `app-release.apk` (`11/11` JVM tests, `0` lint errors); ADB install hit MIUI `INSTALL_FAILED_USER_RESTRICTED` — awaiting user approval tap on phone | `scrcpy 5.2` USB backend requires zero APK reinstall and is ready to launch immediately from updated `BridgeOS.app` (`PID 27672`) |

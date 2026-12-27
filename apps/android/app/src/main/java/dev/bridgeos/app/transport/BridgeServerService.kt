@@ -771,6 +771,7 @@ class BridgeServerService : Service() {
     private fun startLocalServerAndDiscovery() {
         wsServer = BridgeWsServer(InetSocketAddress("0.0.0.0", WS_PORT)).apply {
             isReuseAddr = true
+            isTcpNoDelay = true
             start()
         }
 
@@ -1343,6 +1344,9 @@ class BridgeServerService : Service() {
                 p.optJSONObject("candidate")?.let { mirrorManager.addRemoteIceCandidate(it) }
             }
             "mirror.input_event" -> {
+                if (_state.value.authState == "authenticated" && p.optString("kind") == "nav") {
+                    BridgeAccessibilityService.remoteSessionAuthorized = true
+                }
                 val handled = BridgeAccessibilityService.instance?.handleRemoteInput(p) == true
                 if (!handled && BridgeAccessibilityService.instance == null) {
                     sendSignedToActiveMac(

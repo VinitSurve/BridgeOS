@@ -713,7 +713,7 @@ export function App() {
       if (rtcRef.current) {
         rtcRef.current.getStatsSummary().then(setRemoteDiagnostics).catch(() => {});
       }
-    }, 3000);
+    }, 1500);
 
     return () => {
       unsubVideo?.();

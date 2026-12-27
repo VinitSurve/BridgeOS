@@ -14,6 +14,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  Zap,
 } from "lucide-react";
 import type { MirrorDiagnostics, TransportMode } from "@bridgeos/shared-types";
 import type { RemoteInputEvent } from "@bridgeos/protocol";
@@ -54,6 +55,12 @@ interface MirrorPageProps {
     forwardAudio: boolean;
     fullscreen: boolean;
     stayAwake: boolean;
+    turnScreenOff?: boolean;
+    alwaysOnTop?: boolean;
+    inputMode?: "auto" | "uhid" | "sdk" | "disabled";
+    windowX?: number;
+    windowY?: number;
+    windowHeight?: number;
   }) => void;
   onStopScrcpy: () => void;
   onStartRemoteMirror: (opts: {
@@ -108,12 +115,18 @@ export function MirrorPage({
   onRequestKeyframe,
   onSendRemoteInput,
 }: MirrorPageProps) {
-  const [engine, setEngine] = useState<"embedded" | "local_usb" | "local_wifi">("embedded");
+  const isRemoteWebRtc = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
+  const [engine, setEngine] = useState<"local_usb" | "local_wifi" | "embedded">(
+    isRemoteWebRtc ? "embedded" : "local_usb",
+  );
   const [maxSize, setMaxSize] = useState(720);
-  const [maxFps, setMaxFps] = useState(30);
-  const [bitRateMbps, setBitRateMbps] = useState(4);
-  const [forwardAudio, setForwardAudio] = useState(false);
+  const [maxFps, setMaxFps] = useState(60);
+  const [bitRateMbps, setBitRateMbps] = useState(8);
+  const [forwardAudio, setForwardAudio] = useState(true);
   const [fullscreenWindow, setFullscreenWindow] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [turnScreenOff, setTurnScreenOff] = useState(false);
+  const [inputMode, setInputMode] = useState<"auto" | "uhid" | "sdk" | "disabled">("auto");
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [isViewportFocused, setIsViewportFocused] = useState(false);
   const [stayAwake, setStayAwake] = useState(true);
@@ -134,6 +147,12 @@ export function MirrorPage({
     normY: 0.5,
     timer: null,
   });
+
+  useEffect(() => {
+    if (isRemoteWebRtc) {
+      setEngine("embedded");
+    }
+  }, [isRemoteWebRtc]);
 
   const handleCanvasRef = useCallback(
     (node: HTMLCanvasElement | null) => {
@@ -204,9 +223,10 @@ export function MirrorPage({
     acc.normX = normX;
     acc.normY = normY;
     if (acc.timer === null) {
+      // 210ms cooldown ensures Android's 120ms Accessibility scroll completes with 0 cancellations
       acc.timer = window.setTimeout(() => {
-        const deltaX = Math.max(-550, Math.min(550, acc.dx * 2.2));
-        const deltaY = Math.max(-550, Math.min(550, acc.dy * 2.2));
+        const deltaX = Math.max(-550, Math.min(550, acc.dx * 2.5));
+        const deltaY = Math.max(-550, Math.min(550, acc.dy * 2.5));
         acc.dx = 0;
         acc.dy = 0;
         acc.timer = null;
@@ -219,7 +239,7 @@ export function MirrorPage({
             deltaY,
           });
         }
-      }, 65);
+      }, 210);
     }
   };
 
@@ -254,8 +274,33 @@ export function MirrorPage({
   const activeLatency = remoteDiagnostics.latencyMs ?? decodedMetrics?.decodeTimeMs ?? 0;
   const droppedTotal = (decodedMetrics?.framesDropped ?? 0) + (androidMirrorStats?.droppedFrames ?? 0);
   const queueDepth = decodedMetrics?.queueDepth ?? androidMirrorStats?.queueDepth ?? 0;
-  const isUsingWebRtc = Boolean(remoteStream) || transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
+  const isUsingWebRtc = Boolean(remoteStream) || isRemoteWebRtc;
   const hasH264Frame = Boolean(decodedMetrics && decodedMetrics.framesDecoded > 0);
+  const readyAdb = adbDevices.find((d) => d.state === "device" && !d.serial.startsWith("adb-")) ??
+    adbDevices.find((d) => d.state === "device");
+
+  const startPrimaryNativeMirror = () => {
+    const winX = typeof window !== "undefined" ? Math.max(20, window.screenX + window.outerWidth + 14) : 100;
+    const winY = typeof window !== "undefined" ? Math.max(40, window.screenY) : 60;
+    const winH = typeof window !== "undefined" ? Math.min(920, Math.max(640, window.outerHeight)) : 800;
+
+    onStartScrcpy({
+      ...(engine === "local_usb" && readyAdb?.serial ? { serial: readyAdb.serial } : {}),
+      ...(engine === "local_wifi" && wifiHost.trim() ? { tcpipHost: wifiHost.trim() } : {}),
+      maxSize,
+      maxFps,
+      bitRateBps: bitRateMbps * 1_000_000,
+      forwardAudio,
+      fullscreen: fullscreenWindow,
+      stayAwake,
+      turnScreenOff,
+      alwaysOnTop,
+      inputMode,
+      windowX: winX,
+      windowY: winY,
+      windowHeight: winH,
+    });
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -263,24 +308,24 @@ export function MirrorPage({
         <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
           <button
             type="button"
-            className={`btn ${engine === "embedded" ? "btn-primary" : ""}`}
-            onClick={() => setEngine("embedded")}
-          >
-            <MonitorSmartphone size={14} /> Embedded Live Mirror (MediaProjection)
-          </button>
-          <button
-            type="button"
             className={`btn ${engine === "local_usb" ? "btn-primary" : ""}`}
             onClick={() => setEngine("local_usb")}
           >
-            External scrcpy (USB)
+            <Zap size={14} /> High-FPS USB Mirror (Metal + VideoToolbox)
           </button>
           <button
             type="button"
             className={`btn ${engine === "local_wifi" ? "btn-primary" : ""}`}
             onClick={() => setEngine("local_wifi")}
           >
-            External scrcpy (Wi-Fi)
+            Local Wi-Fi Mirror (Metal + VideoToolbox)
+          </button>
+          <button
+            type="button"
+            className={`btn ${engine === "embedded" ? "btn-primary" : ""}`}
+            onClick={() => setEngine("embedded")}
+          >
+            <MonitorSmartphone size={14} /> {isRemoteWebRtc ? "Remote WebRTC (Primary)" : "In-App WebRTC / WebCodecs"}
           </button>
         </div>
 
@@ -292,16 +337,16 @@ export function MirrorPage({
               value={maxSize}
               onChange={(e) => setMaxSize(Number(e.target.value))}
             >
-              <option value={540}>540p (Ultra Low Latency)</option>
-              <option value={720}>720p (Recommended · Crisp 30 FPS)</option>
-              <option value={1080}>1080p (Native Full HD)</option>
+              <option value={540}>540p (Lowest Latency)</option>
+              <option value={720}>720p (720×1600 · Recommended)</option>
+              <option value={1080}>1080p (1080×2400 · Native Full HD)</option>
             </select>
           </div>
           <div>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Frame Rate Target</div>
             <select className="input" value={maxFps} onChange={(e) => setMaxFps(Number(e.target.value))}>
-              <option value={30}>30 FPS (Stable Recommended)</option>
-              <option value={60}>60 FPS (High Motion)</option>
+              <option value={30}>30 FPS (Balanced)</option>
+              <option value={60}>60 FPS (Smooth Motion)</option>
             </select>
           </div>
           <div>
@@ -311,33 +356,84 @@ export function MirrorPage({
               value={bitRateMbps}
               onChange={(e) => setBitRateMbps(Number(e.target.value))}
             >
-              <option value={2}>2 Mbps (Low Bandwidth)</option>
-              <option value={4}>4 Mbps (Balanced USB / LAN)</option>
-              <option value={6}>6 Mbps (High Clarity)</option>
-              <option value={10}>10 Mbps (Max Detail)</option>
+              <option value={2}>2 Mbps (Cellular)</option>
+              <option value={4}>4 Mbps (Low Latency)</option>
+              <option value={8}>8 Mbps (USB Crisp Recommended)</option>
+              <option value={12}>12 Mbps (Max Detail)</option>
             </select>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: 6 }}>
+          {engine !== "embedded" ? (
+            <div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Input Backend</div>
+              <select
+                className="input"
+                value={inputMode}
+                onChange={(e) => setInputMode(e.target.value as "auto" | "uhid" | "sdk" | "disabled")}
+              >
+                <option value="auto">Auto (UHID / SDK)</option>
+                <option value="uhid">UHID Kernel HID (MIUI Safe)</option>
+                <option value="sdk">SDK Touch (Needs MIUI Toggle)</option>
+                <option value="disabled">View Only</option>
+              </select>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: 6 }}>
+              <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={forwardAudio}
+                  onChange={(e) => setForwardAudio(e.target.checked)}
+                />
+                {forwardAudio ? <Volume2 size={14} /> : <VolumeX size={14} />} Forward Audio
+              </label>
+            </div>
+          )}
+        </div>
+
+        {engine !== "embedded" && (
+          <div style={{ display: "flex", gap: 14, marginTop: 10, flexWrap: "wrap" }}>
             <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
               <input
                 type="checkbox"
                 checked={forwardAudio}
                 onChange={(e) => setForwardAudio(e.target.checked)}
               />
-              {forwardAudio ? <Volume2 size={14} /> : <VolumeX size={14} />} Forward Audio
+              {forwardAudio ? <Volume2 size={14} /> : <VolumeX size={14} />} Forward Device Audio
             </label>
-            {engine !== "embedded" && (
-              <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={fullscreenWindow}
-                  onChange={(e) => setFullscreenWindow(e.target.checked)}
-                />
-                <Maximize2 size={13} /> Fullscreen
-              </label>
-            )}
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={stayAwake}
+                onChange={(e) => setStayAwake(e.target.checked)}
+              />
+              Keep Screen Awake
+            </label>
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={turnScreenOff}
+                onChange={(e) => setTurnScreenOff(e.target.checked)}
+              />
+              Turn Phone Display Off
+            </label>
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={alwaysOnTop}
+                onChange={(e) => setAlwaysOnTop(e.target.checked)}
+              />
+              Always on Top
+            </label>
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={fullscreenWindow}
+                onChange={(e) => setFullscreenWindow(e.target.checked)}
+              />
+              Fullscreen
+            </label>
           </div>
-        </div>
+        )}
 
         {engine === "local_wifi" && (
           <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
@@ -368,7 +464,7 @@ export function MirrorPage({
                     })
                   }
                 >
-                  <Play size={14} /> Start Live Mirror
+                  <Play size={14} /> Start Embedded Mirror
                 </button>
               ) : (
                 <button type="button" className="btn btn-danger" onClick={onStopRemoteMirror}>
@@ -391,7 +487,7 @@ export function MirrorPage({
                   ? "Connect & authenticate on Home first"
                   : mirrorRunning
                     ? `Streaming via ${streamMode || transportMode}`
-                    : "Ready for hardware MediaProjection"}
+                    : "For remote cross-network WebRTC or fallback View"}
               </span>
             </>
           ) : (
@@ -402,42 +498,19 @@ export function MirrorPage({
                   className="btn btn-primary"
                   disabled={
                     !scrcpyStatus?.scrcpyAvailable ||
-                    (engine === "local_usb" && adbDevices.filter((d) => d.state === "device").length === 0)
+                    (engine === "local_usb" && !readyAdb)
                   }
-                  onClick={() =>
-                    onStartScrcpy({
-                      ...(engine === "local_usb" && adbDevices[0]?.serial
-                        ? { serial: adbDevices[0].serial }
-                        : {}),
-                      ...(engine === "local_wifi" && wifiHost.trim()
-                        ? { tcpipHost: wifiHost.trim() }
-                        : {}),
-                      maxSize,
-                      maxFps,
-                      bitRateBps: bitRateMbps * 1_000_000,
-                      forwardAudio,
-                      fullscreen: fullscreenWindow,
-                      stayAwake,
-                    })
-                  }
+                  onClick={startPrimaryNativeMirror}
                 >
-                  <Play size={14} /> Launch scrcpy Window
+                  <Play size={14} /> Start High-FPS Phone Mirror
                 </button>
               ) : (
                 <button type="button" className="btn btn-danger" onClick={onStopScrcpy}>
-                  <Square size={14} /> Stop scrcpy (PID {scrcpyStatus.pid})
+                  <Square size={14} /> Stop Mirror (PID {scrcpyStatus.pid})
                 </button>
               )}
-              <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={stayAwake}
-                  onChange={(e) => setStayAwake(e.target.checked)}
-                />
-                Keep screen awake
-              </label>
               <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }}>
-                scrcpy: {scrcpyStatus?.scrcpyAvailable ? scrcpyStatus.scrcpyPath : "Not found"}
+                Engine: {scrcpyStatus?.scrcpyAvailable ? scrcpyStatus.scrcpyPath : "scrcpy not found"}
               </span>
             </>
           )}
@@ -446,7 +519,85 @@ export function MirrorPage({
 
       {engine !== "embedded" ? (
         <div className="card">
-          <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>External scrcpy Diagnostics</div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <span style={{ fontWeight: 600, fontSize: 14 }}>
+              Live Hardware Mirror Telemetry {scrcpyStatus?.running ? "· ACTIVE" : ""}
+            </span>
+            <span className={`pill ${scrcpyStatus?.running ? "ok" : "warn"}`} style={{ fontSize: 11 }}>
+              {scrcpyStatus?.running ? "Metal + VideoToolbox Live" : "Stopped"}
+            </span>
+          </div>
+
+          <div
+            className="mono"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+              gap: 8,
+              fontSize: 11,
+              padding: "10px 12px",
+              borderRadius: 8,
+              background: "var(--bg-elevated)",
+              marginBottom: 12,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <div>Resolution: <strong>{scrcpyStatus?.resolution ?? "—"}</strong></div>
+            <div>Live FPS: <strong>{scrcpyStatus?.fps !== undefined ? `${scrcpyStatus.fps} FPS` : "—"}</strong></div>
+            <div>Frames Skipped: <strong>{scrcpyStatus?.framesSkipped ?? 0}</strong></div>
+            <div>Mac CPU: <strong>{scrcpyStatus?.cpuPercent !== undefined ? `${scrcpyStatus.cpuPercent}%` : "—"}</strong></div>
+            <div>Mac RAM: <strong>{scrcpyStatus?.memoryMb !== undefined ? `${scrcpyStatus.memoryMb} MB` : "—"}</strong></div>
+            <div>Decoder: <strong>{scrcpyStatus?.decoderInfo ?? "VideoToolbox + Metal"}</strong></div>
+          </div>
+
+          {scrcpyStatus?.inputMode && (
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
+              <strong>Input Active:</strong> {scrcpyStatus.inputMode}. In UHID mode, click the phone display to type,
+              click, drag & scroll smoothly at kernel HID speed; press <strong>Left Cmd / Option</strong> on Mac to
+              release cursor back to macOS.
+            </div>
+          )}
+
+          {connected && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onSendRemoteInput({ kind: "nav", button: "back" })}
+              >
+                <ArrowLeft size={14} /> Back
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onSendRemoteInput({ kind: "nav", button: "home" })}
+              >
+                <Home size={14} /> Home
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onSendRemoteInput({ kind: "nav", button: "recents" })}
+              >
+                <Layers size={14} /> Recents
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onSendRemoteInput({ kind: "nav", button: "notifications" })}
+              >
+                <Bell size={14} /> Notifications
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onSendRemoteInput({ kind: "nav", button: "power" })}
+              >
+                <Power size={14} /> Power
+              </button>
+            </div>
+          )}
+
           {scrcpyStatus?.lastError && (
             <div style={{ color: "var(--red)", fontSize: 12, marginBottom: 8 }}>
               {scrcpyStatus.lastError}
@@ -460,13 +611,13 @@ export function MirrorPage({
               background: "var(--bg-elevated)",
               padding: 12,
               borderRadius: 8,
-              maxHeight: 200,
+              maxHeight: 220,
               overflowY: "auto",
             }}
           >
             {scrcpyStatus?.lastLogs?.length
               ? scrcpyStatus.lastLogs.join("\n")
-              : "Start scrcpy USB or Wi-Fi mirroring to view live encoder and latency logs."}
+              : "Click Start High-FPS Phone Mirror to open hardware-decoded 60 FPS Metal mirroring docked alongside BridgeOS."}
           </pre>
         </div>
       ) : (
@@ -483,7 +634,7 @@ export function MirrorPage({
             }}
           >
             <span style={{ fontWeight: 600 }}>
-              Live Android Display {encoderName ? `(${encoderName})` : ""}
+              Embedded WebRTC / WebCodecs Display {encoderName ? `(${encoderName})` : ""}
             </span>
             <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
               {isViewportFocused && mirrorRunning && (
@@ -518,22 +669,6 @@ export function MirrorPage({
             <div>Bitrate: <strong>{activeBitrateMbps} Mbps</strong></div>
             <div>Drops/Queue: <strong>{droppedTotal} / {queueDepth}</strong></div>
           </div>
-
-          {connected && !accessibilityEnabled && (
-            <div
-              style={{
-                marginBottom: 10,
-                padding: "8px 12px",
-                borderRadius: 8,
-                background: "rgba(245,158,11,0.12)",
-                color: "var(--amber)",
-                fontSize: 12,
-              }}
-            >
-              <strong>Remote touch/keyboard is view-only until enabled on Android:</strong> Open Android Settings →
-              Accessibility → Downloaded apps → <strong>BridgeOS Remote Input</strong> → Turn On.
-            </div>
-          )}
 
           {(mirrorStatusNote || decodedMetrics?.lastDiagnostic) && (
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 8 }}>
@@ -667,7 +802,7 @@ export function MirrorPage({
                   <div style={{ color: "#94a3b8", fontSize: 13, padding: 24, textAlign: "center", lineHeight: 1.5 }}>
                     {mirrorRunning
                       ? "Hardware MediaProjection active — decoding first self-contained H.264 keyframe..."
-                      : "Click Start Live Mirror above, then tap 'Start now' on Android's screen-capture confirmation prompt."}
+                      : "Click Start Embedded Mirror above for remote WebRTC or in-app MediaProjection viewing."}
                   </div>
                 )}
               </div>

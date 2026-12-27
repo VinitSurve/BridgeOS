@@ -53,6 +53,13 @@ export interface ScrcpyStatus {
   adbPath?: string;
   pid?: number;
   mode?: string;
+  fps?: number;
+  framesSkipped?: number;
+  resolution?: string;
+  inputMode?: string;
+  decoderInfo?: string;
+  cpuPercent?: number;
+  memoryMb?: number;
   lastLogs: string[];
   lastError?: string;
 }
@@ -451,6 +458,12 @@ export const desktopApi = {
     forwardAudio: boolean;
     fullscreen: boolean;
     stayAwake: boolean;
+    turnScreenOff?: boolean;
+    alwaysOnTop?: boolean;
+    inputMode?: "auto" | "uhid" | "sdk" | "disabled";
+    windowX?: number;
+    windowY?: number;
+    windowHeight?: number;
   }) => tauriInvoke<ScrcpyStatus>("start_scrcpy_mirror", { options }),
   stopScrcpyMirror: () => tauriInvoke<ScrcpyStatus>("stop_scrcpy_mirror"),
   getScrcpyStatus: () => tauriInvoke<ScrcpyStatus>("get_scrcpy_status"),
