@@ -15,5 +15,11 @@ BridgeOS uses **Workers Free Plan** features that require **no paid subscription
 
 ## Network Switching & Recovery
 
-- Android registers `ConnectivityManager.NetworkCallback` to detect Wi-Fi ↔ mobile data transitions and re-establishes signaling WebSockets automatically.
-- Mac WebRTC triggers `restartIce()` on `iceConnectionState === "disconnected"`.
+- Android initializes its baseline `ConnectivityManager` signature on service startup (`BridgeServerService`) and monitors `onAvailable`, `onLinkPropertiesChanged`, and `onLost` to detect Wi-Fi ↔ mobile data transitions without destroying active `PeerConnection` / `DataChannel` state, issuing `rtc.ice_restart` once Cloudflare signaling is re-established.
+- Mac WebRTC triggers `restartIce()` (`createOffer({ iceRestart: true })`) on `iceConnectionState === "disconnected"`, handles host network/wake events (`handleHostNetworkChange`), queues early remote ICE candidates until `remoteDescription` is set, and prevents `RemotePresenceMonitor` from superseding an active `RemoteWebRtcController` signaling socket (`close code 4000`).
+
+## Empirical Cross-Network Notes (Mac Wi-Fi ↔ Redmi Airtel 4G LTE)
+
+- Deployed free-tier Cloudflare Worker: `https://bridgeos-signaling.survevinit56.workers.dev` (`freeTierCompatible: true`, `turnConfigured: false`, `RATE_LIMIT_MAX_PER_MIN: "300"`).
+- **Direct STUN (`srflx (udp)`)** succeeded across Mac Home Wi-Fi (`192.168.0.100`) ↔ Redmi Airtel 4G LTE CGNAT (`100.70.64.36`), carrying live telemetry, Contacts (`250`), Recent Calls (`80`), SMS threads, Gallery thumbnails (`60–94`), full-res previews, Clipboard sync, and SHA-256 verified file download (`GooglePay_QR.png`), plus seamless live `CELLULAR -> WIFI -> CELLULAR` ICE restarts.
+- **Carrier CGNAT / Symmetric NAT Reality**: Carrier LTE gateways occasionally rotate port mappings to Endpoint-Dependent (Symmetric) NAT behavior where free public STUN alone cannot punch through (`ICE: failed`). BridgeOS detects this honestly (`"Direct WebRTC P2P failed (Symmetric NAT or UDP-blocked Wi-Fi). Configure a self-hosted coturn or custom TURN relay in Settings"`) without imposing any paid TURN service.

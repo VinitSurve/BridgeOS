@@ -18,6 +18,7 @@ Route live cellular SIM call audio bidirectionally (Mac microphone → Android u
 
 ## Supported Experience Delivered
 
-- Full remote SIM call control & status synchronization from Mac (contacts, dialer, recent call logs, incoming call notifications, answer/reject/end/mute/route toggle).
-- Explicit, honest UI disclosure on the Mac **Phone** view (`cellularAudioSupportedOnMac: false`) plus exact hardware probe result.
-- Recommended user workflow for audio: pair Bluetooth earbuds to the phone and trigger **BT** route from Mac, or toggle **Speaker** route.
+- **Full `InCallService` mode (`ROLE_DIALER` held)** AND **Companion Telecom Fallback** (verified on Redmi 10 Prime when `com.google.android.dialer` holds `ROLE_DIALER`): monitors `TelephonyManager.ACTION_PHONE_STATE_CHANGED`, resolves caller ID via `ContactsContract.PhoneLookup`, initiates calls (`ACTION_CALL`), answers (`TelecomManager.acceptRingingCall()`), ends/rejects (`TelecomManager.endCall()`), toggles mic mute (`AudioManager.isMicrophoneMute`), and switches audio routes (`setCommunicationDevice` / speakerphone), synchronized across USB, LAN, and WebRTC DataChannels (`calls.status_req` resyncs active calls on reconnect).
+- **Separate BridgeOS P2P WebRTC VoIP Audio**: Distinct card on **Phone** (`Start VoIP Audio` / `Stop VoIP Audio`) using WebRTC `AudioTrack` + Android `AudioRecord` (`VOICE_COMMUNICATION @ 48 kHz` with AEC/NS) and macOS `NSMicrophoneUsageDescription` in `apps/desktop/src-tauri/Info.plist`. Explicitly labeled as Mac ↔ Android app VoIP audio, never misrepresented as cellular SIM audio.
+- Explicit, honest UI disclosure on the Mac **Phone** view (`cellularAudioSupportedOnMac: false`) plus exact `probeCellularCallAudioSupport()` hardware result (`AudioSource.VOICE_CALL` `STATE_UNINITIALIZED`).
+- Recommended user workflow for cellular audio: pair Bluetooth earbuds to the phone and trigger **BT** route from Mac, or toggle **Speaker** route.
