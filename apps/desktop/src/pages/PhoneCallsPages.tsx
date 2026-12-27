@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Bluetooth,
@@ -7,6 +7,7 @@ import {
   Phone,
   PhoneIncoming,
   PhoneOff,
+  Radio,
   RefreshCw,
   Search,
   Volume2,
@@ -16,13 +17,19 @@ import type {
   CallAudioRoute,
   CallLogEntry,
   ContactRecord,
+  TransportMode,
 } from "@bridgeos/shared-types";
 
 interface PhonePageProps {
   connected: boolean;
+  transportMode: TransportMode;
   contacts: ContactRecord[];
   activeCall: ActiveCallStatus | null;
+  callActionFeedback?: string;
+  voipActive: boolean;
   onRefreshContacts: () => void;
+  onRefreshCallStatus: () => void;
+  onToggleVoip: (enable: boolean) => void;
   onCallAction: (action: {
     type: "dial" | "answer" | "reject" | "end" | "mute" | "unmute" | "audio_route";
     number?: string;
@@ -32,13 +39,33 @@ interface PhonePageProps {
 
 export function PhonePage({
   connected,
+  transportMode,
   contacts,
   activeCall,
+  callActionFeedback,
+  voipActive,
   onRefreshContacts,
+  onRefreshCallStatus,
+  onToggleVoip,
   onCallAction,
 }: PhonePageProps) {
   const [dialInput, setDialInput] = useState("");
   const [search, setSearch] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!activeCall || activeCall.state !== "active") return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [activeCall]);
+
+  const formatDuration = (startMs?: number) => {
+    if (!startMs) return "00:00";
+    const totalSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+    const mins = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    const secs = String(totalSec % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  };
 
   if (!connected) {
     return (
@@ -55,6 +82,7 @@ export function PhonePage({
   );
 
   const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
+  const isWebRtc = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -64,33 +92,50 @@ export function PhonePage({
           borderColor: "rgba(245, 158, 11, 0.35)",
           background: "rgba(245, 158, 11, 0.08)",
           display: "flex",
+          justifyContent: "space-between",
           gap: 10,
           alignItems: "flex-start",
           fontSize: 12,
         }}
       >
-        <AlertTriangle size={16} color="var(--amber)" style={{ flexShrink: 0, marginTop: 2 }} />
-        <div>
-          <strong>Cellular Call Audio Boundary (Unrooted Android + macOS):</strong> BridgeOS uses Android{" "}
-          <span className="mono">TelecomManager</span> & <span className="mono">InCallService</span> for full SIM call
-          signaling (dial, answer, reject, end, mute, audio-route selection). Android restricts third-party apps from
-          capturing raw cellular uplink/downlink audio (<span className="mono">EX_SECURITY</span>), and macOS lacks a
-          native Bluetooth Hands-Free (HF) client profile. For two-way audio on Mac, use a Bluetooth headset paired to
-          Android or speakerphone audio route.
+        <div style={{ display: "flex", gap: 10 }}>
+          <AlertTriangle size={16} color="var(--amber)" style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <strong>Cellular SIM Control vs Audio Boundary:</strong>{" "}
+            {activeCall?.dialerRoleHeld
+              ? "BridgeOS Default Dialer active (full InCallService signaling)."
+              : "Using Companion Telecom Fallback (detects incoming/active SIM calls & controls answer/reject/end/mute/speaker even with Google/MIUI Dialer active)."}{" "}
+            {activeCall?.cellularAudioNote ||
+              "Android restricts third-party raw cellular VOICE_CALL audio (EX_SECURITY), and macOS lacks public HFP-HF APIs."}
+          </div>
         </div>
+        <button type="button" className="btn" onClick={onRefreshCallStatus} style={{ flexShrink: 0 }}>
+          <RefreshCw size={13} /> Sync Call State
+        </button>
       </div>
+
+      {callActionFeedback && (
+        <div className="card" style={{ padding: "8px 12px", fontSize: 12, color: "var(--text-secondary)" }}>
+          {callActionFeedback}
+        </div>
+      )}
 
       {activeCall && activeCall.state !== "idle" && activeCall.state !== "disconnected" && (
         <div className="card" style={{ borderColor: "var(--accent)" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
             <div>
               <div style={{ fontSize: 12, color: "var(--accent)", fontWeight: 600 }}>
                 {activeCall.state.replace("_", " ").toUpperCase()}
+                {activeCall.state === "active"
+                  ? ` · ${formatDuration(activeCall.connectedAt ?? activeCall.startedAt)}`
+                  : ""}
               </div>
               <div style={{ fontSize: 20, fontWeight: 700, marginTop: 2 }}>
-                {activeCall.contactName || activeCall.number}
+                {activeCall.contactName || activeCall.number || "Cellular Call"}
               </div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{activeCall.number}</div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                {activeCall.number} · Route: {activeCall.audioRoute.toUpperCase()}
+              </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               {activeCall.state === "ringing_incoming" ? (
@@ -254,6 +299,25 @@ export function PhonePage({
             )}
           </div>
         </div>
+      </div>
+
+      <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+        <div>
+          <div style={{ fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
+            <Radio size={15} color="var(--accent)" /> BridgeOS P2P VoIP Audio (WebRTC · Separate from SIM Calling)
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+            Direct peer-to-peer Mac ↔ Android app microphone & speaker channel over WebRTC. Does not carry cellular carrier SIM audio.
+          </div>
+        </div>
+        <button
+          type="button"
+          className={`btn ${voipActive ? "btn-danger" : "btn-primary"}`}
+          disabled={!isWebRtc}
+          onClick={() => onToggleVoip(!voipActive)}
+        >
+          {voipActive ? "Stop VoIP Audio" : isWebRtc ? "Start VoIP Audio" : "Connect Remote WebRTC First"}
+        </button>
       </div>
     </div>
   );

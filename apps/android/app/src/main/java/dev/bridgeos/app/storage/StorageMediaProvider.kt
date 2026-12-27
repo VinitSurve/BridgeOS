@@ -131,10 +131,11 @@ class StorageMediaProvider(private val context: Context) {
     fun streamFileForDownload(
         remotePathOrUri: String,
         startOffset: Long = 0L,
+        chunkBytes: Int = ProtocolConstants.MAX_FILE_CHUNK_BYTES,
         shouldContinue: () -> Boolean = { true },
         onChunk: (offset: Long, totalBytes: Long, dataB64: String) -> Unit,
     ): Pair<Long, String>? {
-        val chunkSize = ProtocolConstants.MAX_FILE_CHUNK_BYTES
+        val chunkSize = chunkBytes.coerceIn(16 * 1024, ProtocolConstants.MAX_FILE_CHUNK_BYTES)
         val digest = MessageDigest.getInstance("SHA-256")
 
         if (remotePathOrUri.startsWith("content://")) {

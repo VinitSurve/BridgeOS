@@ -14,6 +14,7 @@ object ProtocolConstants {
     const val MAX_DATA_BYTES = 10 * 1024 * 1024
     const val MAX_CLIPBOARD_BYTES = 64 * 1024
     const val MAX_FILE_CHUNK_BYTES = 256 * 1024
+    const val MAX_WEBRTC_CHUNK_BYTES = 32 * 1024
     val DATA_HEAVY_TYPES = setOf(
         "files.transfer_chunk",
         "files.list_res",

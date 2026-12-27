@@ -21,6 +21,7 @@ import type {
   MirrorConfig,
   MirrorDiagnostics,
   PairedDeviceRecord,
+  RemoteIceDiagnostics,
   SmsMessage,
   SmsThread,
   TransportMode,
@@ -181,29 +182,100 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
+export function splitDataChannelFrames(json: string, safeBytes = 56 * 1024, sliceChars = 40_000): string[] {
+  const utf8 = new TextEncoder().encode(json);
+  if (utf8.byteLength <= safeBytes) return [json];
+  const fragId = randomNonceB64(9);
+  const total = Math.ceil(json.length / sliceChars);
+  const frames: string[] = [];
+  for (let idx = 0; idx < total; idx++) {
+    const part = json.slice(idx * sliceChars, (idx + 1) * sliceChars);
+    frames.push(JSON.stringify({ __dc_frag: true, id: fragId, idx, total, part }));
+  }
+  return frames;
+}
+
+export function assembleDataChannelFrame(
+  raw: string,
+  buckets: Map<string, { total: number; createdAt: number; parts: Map<number, string> }>,
+): string | null {
+  if (!raw.includes("\"__dc_frag\"")) return raw;
+  try {
+    const obj = JSON.parse(raw) as {
+      __dc_frag?: boolean;
+      id?: string;
+      idx?: number;
+      total?: number;
+      part?: string;
+    };
+    if (!obj.__dc_frag || !obj.id || typeof obj.idx !== "number" || !obj.total || obj.part === undefined) {
+      return raw;
+    }
+    let bucket = buckets.get(obj.id);
+    if (!bucket) {
+      bucket = { total: obj.total, createdAt: Date.now(), parts: new Map() };
+      buckets.set(obj.id, bucket);
+    }
+    bucket.parts.set(obj.idx, obj.part);
+    if (bucket.parts.size !== bucket.total) return null;
+    buckets.delete(obj.id);
+    let assembled = "";
+    for (let i = 0; i < bucket.total; i++) {
+      const piece = bucket.parts.get(i);
+      if (piece === undefined) return null;
+      assembled += piece;
+    }
+    return assembled;
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteWebRtcController {
   private pc: RTCPeerConnection | null = null;
   private controlChannel: RTCDataChannel | null = null;
   private signalWs: WebSocket | null = null;
   private onControlMessage: (msg: string) => void;
   private onRemoteStream: (stream: MediaStream | null) => void;
+  private onRemoteAudioStream: (stream: MediaStream | null) => void;
   private onStateChange: (mode: TransportMode, error?: string) => void;
+  private onPeerPresence: (online: boolean) => void;
   private signalingUrl = "";
   private roomId = "";
   private localDeviceId = "";
   private targetDeviceId = "";
   private signFn: (canonical: string) => Promise<string>;
   private publicKeySpkiB64 = "";
+  private turnConfigured = false;
+  private customTurn?: { urls: string; username: string; credential: string } | undefined;
+  private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private incomingFragments = new Map<
+    string,
+    { total: number; createdAt: number; parts: Map<number, string> }
+  >();
+  private reconnectTimer: number | null = null;
+  private iceRestartTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private lastOfferSentAt = 0;
+  private sendingOffer = false;
+  private manuallyClosed = false;
+  private localVoipStream: MediaStream | null = null;
+  private voipSender: RTCRtpSender | null = null;
 
   constructor(opts: {
     onControlMessage: (msg: string) => void;
     onRemoteStream: (stream: MediaStream | null) => void;
+    onRemoteAudioStream?: (stream: MediaStream | null) => void;
     onStateChange: (mode: TransportMode, error?: string) => void;
+    onPeerPresence?: (online: boolean) => void;
     signFn: (canonical: string) => Promise<string>;
   }) {
     this.onControlMessage = opts.onControlMessage;
     this.onRemoteStream = opts.onRemoteStream;
+    this.onRemoteAudioStream = opts.onRemoteAudioStream ?? (() => {});
     this.onStateChange = opts.onStateChange;
+    this.onPeerPresence = opts.onPeerPresence ?? (() => {});
     this.signFn = opts.signFn;
   }
 
@@ -216,43 +288,83 @@ export class RemoteWebRtcController {
     customTurn?: { urls: string; username: string; credential: string };
   }): Promise<void> {
     this.close();
+    this.manuallyClosed = false;
+    this.reconnectAttempt = 0;
     this.signalingUrl = params.signalingUrl.replace(/\/$/, "");
     this.roomId = params.roomId;
     this.localDeviceId = params.localDeviceId;
     this.targetDeviceId = params.targetDeviceId;
     this.publicKeySpkiB64 = params.publicKeySpkiB64;
+    this.customTurn = params.customTurn;
 
+    const iceServers = await this.loadIceServers();
+    this.initPeerConnection(iceServers);
+    this.openSignalingSocket();
+  }
+
+  private async loadIceServers(): Promise<IceServerConfig[]> {
     const iceServers: IceServerConfig[] = [
-      { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
+      {
+        urls: [
+          "stun:stun.cloudflare.com:3478",
+          "stun:stun.l.google.com:19302",
+          "stun:stun1.l.google.com:19302",
+        ],
+      },
     ];
+    this.turnConfigured = false;
     try {
-      const resp = await fetch(`${this.signalingUrl}/ice-config`);
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 4500);
+      const resp = await fetch(`${this.signalingUrl}/ice-config`, { signal: controller.signal });
+      clearTimeout(timeout);
       if (resp.ok) {
-        const data = (await resp.json()) as { iceServers?: IceServerConfig[] };
+        const data = (await resp.json()) as {
+          iceServers?: IceServerConfig[];
+          turnConfigured?: boolean;
+        };
         if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
           iceServers.splice(0, iceServers.length, ...data.iceServers);
+        }
+        if (data.turnConfigured) {
+          this.turnConfigured = true;
         }
       }
     } catch {
       // Fallback to public STUN list above
     }
 
-    if (
-      params.customTurn?.urls &&
-      params.customTurn.username &&
-      params.customTurn.credential
-    ) {
-      iceServers.push({
-        urls: params.customTurn.urls.split(",").map((s) => s.trim()).filter(Boolean),
-        username: params.customTurn.username,
-        credential: params.customTurn.credential,
-      });
+    if (this.customTurn?.urls?.trim()) {
+      const urls = this.customTurn.urls
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (urls.length > 0) {
+        iceServers.push({
+          urls,
+          ...(this.customTurn.username ? { username: this.customTurn.username } : {}),
+          ...(this.customTurn.credential ? { credential: this.customTurn.credential } : {}),
+        });
+        if (urls.some((u) => u.startsWith("turn:") || u.startsWith("turns:"))) {
+          this.turnConfigured = true;
+        }
+      }
     }
+    return iceServers;
+  }
 
-    const wsUrl = this.signalingUrl.replace(/^http/, "ws") + `/rooms/${this.roomId}/ws`;
-    this.signalWs = new WebSocket(wsUrl);
+  private initPeerConnection(iceServers: IceServerConfig[]): void {
+    this.pendingRemoteCandidates = [];
+    this.incomingFragments.clear();
+    this.lastOfferSentAt = 0;
+    this.sendingOffer = false;
+    this.controlChannel?.close();
+    this.pc?.close();
 
-    this.pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    this.pc = new RTCPeerConnection({
+      iceServers: iceServers as RTCIceServer[],
+      iceCandidatePoolSize: 2,
+    });
     this.controlChannel = this.pc.createDataChannel("bridge-control", { ordered: true });
     this.wireDataChannel(this.controlChannel);
 
@@ -265,7 +377,11 @@ export class RemoteWebRtcController {
 
     this.pc.ontrack = (ev) => {
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
-      this.onRemoteStream(stream);
+      if (ev.track.kind === "audio") {
+        this.onRemoteAudioStream(stream);
+      } else {
+        this.onRemoteStream(stream);
+      }
     };
 
     this.pc.onicecandidate = async (ev) => {
@@ -280,22 +396,57 @@ export class RemoteWebRtcController {
     this.pc.oniceconnectionstatechange = () => {
       const st = this.pc?.iceConnectionState;
       if (st === "connected" || st === "completed") {
-        this.detectCandidateMode().then((mode) => this.onStateChange(mode));
-      } else if (st === "failed") {
-        this.onStateChange(
-          "disconnected",
-          "Direct WebRTC P2P failed (symmetric NAT). Configure a self-hosted or custom TURN server in Settings.",
-        );
+        if (this.iceRestartTimer !== null) {
+          clearTimeout(this.iceRestartTimer);
+          this.iceRestartTimer = null;
+        }
+        this.detectCandidateMode().then((mode) => {
+          if (this.controlChannel?.readyState === "open") {
+            this.onStateChange(mode);
+          }
+        });
       } else if (st === "disconnected") {
-        this.pc?.restartIce();
+        if (this.iceRestartTimer === null) {
+          this.iceRestartTimer = window.setTimeout(() => {
+            this.iceRestartTimer = null;
+            this.restartIce().catch(() => {});
+          }, 1500);
+        }
+      } else if (st === "failed") {
+        const msg = this.turnConfigured
+          ? "WebRTC ICE failed even with TURN configured. Verify TURN reachability, ports (3478/5349/443), and credentials."
+          : "Direct WebRTC P2P failed (Symmetric NAT or UDP-blocked Wi-Fi). Configure a self-hosted coturn or custom TURN relay in Settings.";
+        this.onStateChange("disconnected", msg);
       }
     };
+  }
 
-    this.signalWs.onopen = async () => {
+  private openSignalingSocket(): void {
+    if (this.manuallyClosed) return;
+    if (this.signalWs) {
+      try {
+        this.signalWs.close(1000, "reconnect");
+      } catch {
+        // ignore
+      }
+      this.signalWs = null;
+    }
+
+    const wsUrl = this.signalingUrl.replace(/^http/, "ws") + `/rooms/${this.roomId}/ws`;
+    const ws = new WebSocket(wsUrl);
+    this.signalWs = ws;
+
+    ws.onopen = async () => {
+      if (this.signalWs !== ws || this.manuallyClosed) return;
+      this.reconnectAttempt = 0;
       await this.sendSignal("register", { role: "desktop" }, true);
+      if (this.pingTimer !== null) clearInterval(this.pingTimer);
+      this.pingTimer = window.setInterval(() => {
+        this.sendSignal("ping", {}).catch(() => {});
+      }, 20_000);
     };
 
-    this.signalWs.onmessage = async (ev) => {
+    ws.onmessage = async (ev) => {
       try {
         const msg = JSON.parse(String(ev.data)) as {
           type: string;
@@ -309,29 +460,55 @@ export class RemoteWebRtcController {
           return;
         }
         if (msg.type === "registered") {
-          if (Array.isArray(msg.otherPeers) && msg.otherPeers.includes(this.targetDeviceId)) {
-            await this.createAndSendOffer();
+          const online = Array.isArray(msg.otherPeers) && msg.otherPeers.includes(this.targetDeviceId);
+          this.onPeerPresence(online);
+          if (online) {
+            await this.createAndSendOffer(false);
           }
           return;
         }
         if (msg.type === "peer_online" && msg.deviceId === this.targetDeviceId) {
-          await this.createAndSendOffer();
+          this.onPeerPresence(true);
+          if (this.pc?.signalingState === "stable" && Date.now() - this.lastOfferSentAt > 2500) {
+            await this.createAndSendOffer(false);
+          }
+          return;
+        }
+        if (msg.type === "peer_offline" && msg.deviceId === this.targetDeviceId) {
+          this.onPeerPresence(false);
           return;
         }
         if (msg.type === "relayed" && msg.payload && this.pc) {
-          if (msg.payload.kind === "rtc.ready") {
-            await this.createAndSendOffer();
-          } else if (msg.payload.kind === "rtc.answer" && msg.payload.sdp) {
+          const kind = msg.payload.kind;
+          if (kind === "rtc.ready") {
+            this.onPeerPresence(true);
+            if (this.pc.signalingState === "stable" && Date.now() - this.lastOfferSentAt > 2500) {
+              await this.createAndSendOffer(this.pc.iceConnectionState !== "new");
+            }
+          } else if (kind === "rtc.renegotiate") {
+            await this.createAndSendOffer(false);
+          } else if (kind === "rtc.ice_restart") {
+            await this.restartIce();
+          } else if (kind === "rtc.answer" && msg.payload.sdp) {
             if (this.pc.signalingState === "have-local-offer") {
               await this.pc.setRemoteDescription({ type: "answer", sdp: msg.payload.sdp });
+              await this.flushPendingCandidates();
             }
-          } else if (msg.payload.kind === "rtc.offer" && msg.payload.sdp) {
+          } else if (kind === "rtc.offer" && msg.payload.sdp) {
+            if (this.pc.signalingState === "have-local-offer") {
+              await this.pc.setLocalDescription({ type: "rollback" });
+            }
             await this.pc.setRemoteDescription({ type: "offer", sdp: msg.payload.sdp });
+            await this.flushPendingCandidates();
             const answer = await this.pc.createAnswer();
             await this.pc.setLocalDescription(answer);
             await this.sendSignal("relay", { kind: "rtc.answer", sdp: answer.sdp });
-          } else if (msg.payload.kind === "rtc.ice_candidate" && msg.payload.candidate) {
-            await this.pc.addIceCandidate(msg.payload.candidate);
+          } else if (kind === "rtc.ice_candidate" && msg.payload.candidate) {
+            if (!this.pc.remoteDescription) {
+              this.pendingRemoteCandidates.push(msg.payload.candidate);
+            } else {
+              await this.pc.addIceCandidate(msg.payload.candidate);
+            }
           }
         }
       } catch (err) {
@@ -339,20 +516,124 @@ export class RemoteWebRtcController {
       }
     };
 
-    this.signalWs.onerror = () => {
-      this.onStateChange("disconnected", "Signaling WebSocket connection failed");
+    ws.onclose = (ev) => {
+      if (this.signalWs !== ws) return;
+      this.signalWs = null;
+      if (this.pingTimer !== null) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (!this.manuallyClosed && ev.code !== 4000) {
+        this.scheduleSignalReconnect();
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.signalWs === ws && !this.manuallyClosed) {
+        this.onStateChange("disconnected", "Signaling WebSocket connection interrupted — retrying...");
+      }
     };
   }
 
-  private async createAndSendOffer(): Promise<void> {
-    if (!this.pc) return;
-    if (this.pc.getTransceivers().length === 0) {
-      this.pc.addTransceiver("video", { direction: "recvonly" });
-      this.pc.addTransceiver("audio", { direction: "sendrecv" });
+  private scheduleSignalReconnect(): void {
+    if (this.manuallyClosed || this.reconnectTimer !== null) return;
+    const attempt = this.reconnectAttempt++;
+    const delayMs = Math.min(30_000, 2000 * 2 ** Math.min(attempt, 4));
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.manuallyClosed && (!this.signalWs || this.signalWs.readyState === WebSocket.CLOSED)) {
+        this.openSignalingSocket();
+      }
+    }, delayMs);
+  }
+
+  async handleHostNetworkChange(): Promise<void> {
+    if (this.manuallyClosed) return;
+    const iceServers = await this.loadIceServers();
+    if (this.pc) {
+      this.pc.setConfiguration({ iceServers: iceServers as RTCIceServer[], iceCandidatePoolSize: 2 });
     }
-    const offer = await this.pc.createOffer();
-    await this.pc.setLocalDescription(offer);
-    await this.sendSignal("relay", { kind: "rtc.offer", sdp: offer.sdp });
+    this.openSignalingSocket();
+    await this.restartIce();
+  }
+
+  async restartIce(): Promise<void> {
+    if (!this.pc || this.pc.signalingState === "closed") return;
+    if (typeof this.pc.restartIce === "function") {
+      this.pc.restartIce();
+    }
+    await this.createAndSendOffer(true);
+  }
+
+  private async flushPendingCandidates(): Promise<void> {
+    if (!this.pc || !this.pc.remoteDescription) return;
+    const queued = this.pendingRemoteCandidates.splice(0);
+    for (const c of queued) {
+      await this.pc.addIceCandidate(c).catch(() => {});
+    }
+  }
+
+  private async createAndSendOffer(iceRestart = false): Promise<void> {
+    if (!this.pc || this.pc.signalingState === "closed" || this.sendingOffer) return;
+    if (!iceRestart && this.pc.signalingState === "have-local-offer") return;
+    this.sendingOffer = true;
+    try {
+      if (this.pc.getTransceivers().length === 0) {
+        this.pc.addTransceiver("video", { direction: "recvonly" });
+        this.pc.addTransceiver("audio", { direction: "sendrecv" });
+      }
+      const offer = await this.pc.createOffer({ iceRestart });
+      await this.pc.setLocalDescription(offer);
+      this.lastOfferSentAt = Date.now();
+      await this.sendSignal("relay", { kind: "rtc.offer", sdp: offer.sdp });
+    } finally {
+      this.sendingOffer = false;
+    }
+  }
+
+  async setVoipMicEnabled(enabled: boolean): Promise<boolean> {
+    if (!this.pc) return false;
+    if (!enabled) {
+      if (this.voipSender) {
+        try {
+          await this.voipSender.replaceTrack(null);
+        } catch {
+          // ignore
+        }
+      }
+      this.localVoipStream?.getTracks().forEach((t) => t.stop());
+      this.localVoipStream = null;
+      return true;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0];
+      if (!track) return false;
+      this.localVoipStream = stream;
+      const audioTransceiver = this.pc
+        .getTransceivers()
+        .find((t) => t.receiver.track?.kind === "audio" || t.sender.track?.kind === "audio");
+      if (audioTransceiver) {
+        await audioTransceiver.sender.replaceTrack(track);
+        this.voipSender = audioTransceiver.sender;
+      } else {
+        this.voipSender = this.pc.addTrack(track, stream);
+      }
+      await this.createAndSendOffer(false);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private handleIncomingDataChannelPayload(raw: string): void {
+    const assembled = assembleDataChannelFrame(raw, this.incomingFragments);
+    if (assembled !== null) {
+      this.onControlMessage(assembled);
+    }
   }
 
   private wireDataChannel(dc: RTCDataChannel): void {
@@ -360,10 +641,12 @@ export class RemoteWebRtcController {
       this.detectCandidateMode().then((mode) => this.onStateChange(mode));
     };
     dc.onmessage = (ev) => {
-      this.onControlMessage(String(ev.data));
+      this.handleIncomingDataChannelPayload(String(ev.data));
     };
     dc.onclose = () => {
-      this.onStateChange("disconnected");
+      if (!this.manuallyClosed) {
+        this.onStateChange("disconnected", "WebRTC DataChannel closed — reconnecting...");
+      }
     };
   }
 
@@ -385,12 +668,50 @@ export class RemoteWebRtcController {
     return "webrtc_direct";
   }
 
-  sendDataChannel(json: string): boolean {
-    if (this.controlChannel && this.controlChannel.readyState === "open") {
-      this.controlChannel.send(json);
-      return true;
+  async getIceDiagnostics(): Promise<RemoteIceDiagnostics> {
+    if (!this.pc) {
+      return {
+        iceConnectionState: "closed",
+        connectionState: "closed",
+        dataChannelState: "closed",
+        turnConfigured: this.turnConfigured,
+      };
     }
-    return false;
+    let candidateType: string | undefined;
+    let transportProtocol: string | undefined;
+    try {
+      const stats = await this.pc.getStats();
+      for (const report of stats.values()) {
+        if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+          const remote = stats.get(report.remoteCandidateId);
+          candidateType = typeof remote?.candidateType === "string" ? remote.candidateType : undefined;
+          transportProtocol = typeof remote?.protocol === "string" ? remote.protocol : undefined;
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      iceConnectionState: this.pc.iceConnectionState,
+      connectionState: this.pc.connectionState,
+      dataChannelState: this.controlChannel?.readyState ?? "closed",
+      ...(candidateType ? { candidateType } : {}),
+      ...(transportProtocol ? { transportProtocol } : {}),
+      turnConfigured: this.turnConfigured,
+    };
+  }
+
+  getDataChannelBufferedAmount(): number {
+    return this.controlChannel?.bufferedAmount ?? 0;
+  }
+
+  sendDataChannel(json: string): boolean {
+    if (!this.controlChannel || this.controlChannel.readyState !== "open") return false;
+    for (const frame of splitDataChannelFrames(json)) {
+      this.controlChannel.send(frame);
+    }
+    return true;
   }
 
   async getStatsSummary(): Promise<Partial<MirrorDiagnostics>> {
@@ -422,7 +743,7 @@ export class RemoteWebRtcController {
   }
 
   private async sendSignal(
-    type: "register" | "relay",
+    type: "register" | "relay" | "ping",
     payload: Record<string, unknown>,
     includePubKey = false,
   ): Promise<void> {
@@ -456,6 +777,22 @@ export class RemoteWebRtcController {
   }
 
   close(): void {
+    this.manuallyClosed = true;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.iceRestartTimer !== null) {
+      clearTimeout(this.iceRestartTimer);
+      this.iceRestartTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.localVoipStream?.getTracks().forEach((t) => t.stop());
+    this.localVoipStream = null;
+    this.voipSender = null;
     this.controlChannel?.close();
     this.controlChannel = null;
     this.pc?.close();
@@ -463,6 +800,118 @@ export class RemoteWebRtcController {
     this.signalWs?.close();
     this.signalWs = null;
     this.onRemoteStream(null);
+    this.onRemoteAudioStream(null);
+    this.onPeerPresence(false);
+  }
+}
+
+export class RemotePresenceMonitor {
+  private ws: WebSocket | null = null;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly params: {
+      signalingUrl: string;
+      roomId: string;
+      localDeviceId: string;
+      targetDeviceId: string;
+      publicKeySpkiB64: string;
+      signFn: (canonical: string) => Promise<string>;
+      onPresenceChange: (peerId: string, online: boolean) => void;
+    },
+  ) {}
+
+  start(): void {
+    this.closed = false;
+    this.openSocket();
+  }
+
+  private openSocket(): void {
+    if (this.closed) return;
+    const base = this.params.signalingUrl.replace(/\/$/, "");
+    const wsUrl = base.replace(/^http/, "ws") + `/rooms/${this.params.roomId}/ws`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    const sendSigned = async (type: "register" | "ping", payload: Record<string, unknown>, includePub = false) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const timestamp = Date.now();
+      const nonce = randomNonceB64(18);
+      const body = canonicalJson({
+        v: PROTOCOL_VERSION,
+        type,
+        senderId: this.params.localDeviceId,
+        timestamp,
+        nonce,
+        payload,
+      });
+      const signatureB64 = await this.params.signFn(body);
+      ws.send(
+        JSON.stringify({
+          v: PROTOCOL_VERSION,
+          type,
+          senderId: this.params.localDeviceId,
+          timestamp,
+          nonce,
+          ...(includePub ? { publicKeySpkiB64: this.params.publicKeySpkiB64 } : {}),
+          payload,
+          signatureB64,
+        }),
+      );
+    };
+
+    ws.onopen = () => {
+      sendSigned("register", { role: "presence" }, true).catch(() => {});
+      if (this.pingTimer !== null) clearInterval(this.pingTimer);
+      this.pingTimer = window.setInterval(() => {
+        sendSigned("ping", {}).catch(() => {});
+      }, 25_000);
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          type?: string;
+          otherPeers?: string[];
+          deviceId?: string;
+        };
+        if (msg.type === "registered") {
+          const online = Array.isArray(msg.otherPeers) && msg.otherPeers.includes(this.params.targetDeviceId);
+          this.params.onPresenceChange(this.params.targetDeviceId, online);
+        } else if (msg.type === "peer_online" && msg.deviceId === this.params.targetDeviceId) {
+          this.params.onPresenceChange(this.params.targetDeviceId, true);
+        } else if (msg.type === "peer_offline" && msg.deviceId === this.params.targetDeviceId) {
+          this.params.onPresenceChange(this.params.targetDeviceId, false);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (this.pingTimer !== null) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (!this.closed && ev.code !== 4000) {
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          this.openSocket();
+        }, 5000);
+      }
+    };
+
+    ws.onerror = () => ws.close();
+  }
+
+  stop(): void {
+    this.closed = true;
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    if (this.pingTimer !== null) clearInterval(this.pingTimer);
+    this.ws?.close();
+    this.ws = null;
   }
 }
 

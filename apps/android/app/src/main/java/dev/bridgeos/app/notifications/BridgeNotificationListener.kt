@@ -16,11 +16,15 @@ class BridgeNotificationListener : NotificationListenerService() {
 
         @Volatile
         var onNotificationEvent: ((action: String, item: JSONObject) -> Unit)? = null
+
+        @Volatile
+        var onListenerReady: (() -> Unit)? = null
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
+        onListenerReady?.invoke()
     }
 
     override fun onListenerDisconnected() {

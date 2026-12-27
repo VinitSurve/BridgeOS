@@ -1,10 +1,14 @@
 package dev.bridgeos.app.comms
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
@@ -315,6 +319,109 @@ class ContactsSmsProvider(private val context: Context) {
             val intent = Intent(Intent.ACTION_DIAL, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
             Result.success(Unit)
+        }
+    }
+
+    fun isDefaultDialer(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = context.getSystemService(RoleManager::class.java)
+                rm?.isRoleHeld(RoleManager.ROLE_DIALER) == true
+            } else {
+                val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                tm.defaultDialerPackage == context.packageName
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun lookupContactName(number: String?): String? {
+        val clean = number?.trim().orEmpty()
+        if (clean.isEmpty() || clean.equals("Unknown", ignoreCase = true) || clean.equals("Private", ignoreCase = true)) {
+            return null
+        }
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
+        return try {
+            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(clean))
+            context.contentResolver.query(
+                uri,
+                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    fun acceptIncomingCallFallback(): Result<Unit> {
+        if (!hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
+            return Result.failure(SecurityException("ANSWER_PHONE_CALLS permission not granted"))
+        }
+        return try {
+            val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            tm.acceptRingingCall()
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    fun endOrRejectCallFallback(): Result<Unit> {
+        if (!hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
+            return Result.failure(SecurityException("ANSWER_PHONE_CALLS permission not granted"))
+        }
+        return try {
+            val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tm.endCall() else false
+            if (ok) Result.success(Unit) else Result.failure(IllegalStateException("No active call or TelecomManager.endCall() rejected"))
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun setMicMuteFallback(mute: Boolean): Result<Unit> {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.isMicrophoneMute = mute
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun setAudioRouteFallback(route: String): Result<Unit> {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val targetType = when (route) {
+                    "speaker" -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    "bluetooth" -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    "wired_headset" -> AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    else -> AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val dev = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
+                if (dev != null) {
+                    am.setCommunicationDevice(dev)
+                } else {
+                    am.isSpeakerphoneOn = route == "speaker"
+                }
+            } else {
+                am.isSpeakerphoneOn = route == "speaker"
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 }

@@ -22,9 +22,13 @@ class BridgeInCallService : InCallService() {
     private var isMuted: Boolean = false
     private var currentRoute: String = "earpiece"
     private var cellularNote: String = "Unverified"
+    private var connectedAtMs: Long? = null
 
     private val callback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
+            if (state == Call.STATE_ACTIVE && connectedAtMs == null) {
+                connectedAtMs = System.currentTimeMillis()
+            }
             emitStatus(call)
         }
     }
@@ -45,6 +49,7 @@ class BridgeInCallService : InCallService() {
         super.onCallAdded(call)
         activeCall?.unregisterCallback(callback)
         activeCall = call
+        connectedAtMs = null
         call.registerCallback(callback)
         emitStatus(call)
     }
@@ -54,6 +59,7 @@ class BridgeInCallService : InCallService() {
         call.unregisterCallback(callback)
         if (activeCall == call) {
             activeCall = null
+            connectedAtMs = null
         }
         emitIdleStatus(call)
     }
@@ -122,18 +128,59 @@ class BridgeInCallService : InCallService() {
             else -> "idle"
         }
         val num = call.details?.handle?.schemeSpecificPart ?: "Unknown"
+        val resolvedName = call.details?.callerDisplayName?.takeIf { it.isNotEmpty() }
+            ?: ContactsSmsProvider(this).lookupContactName(num)
         val json = JSONObject().apply {
             put("callId", "${call.hashCode()}-$num")
             put("number", num)
-            call.details?.callerDisplayName?.takeIf { it.isNotEmpty() }?.let { put("contactName", it) }
+            resolvedName?.let { put("contactName", it) }
             put("state", stateName)
             put("isMuted", isMuted)
             put("audioRoute", currentRoute)
             put("startedAt", call.details?.creationTimeMillis ?: System.currentTimeMillis())
+            connectedAtMs?.let { put("connectedAt", it) }
+            put("dialerRoleHeld", true)
+            put("capabilitySource", "incall_service")
             put("cellularAudioSupportedOnMac", false)
             put("cellularAudioNote", cellularNote)
         }
         onCallStatusChanged?.invoke(json)
+    }
+
+    fun currentStatusSnapshot(): JSONObject? = activeCall?.let { buildStatusJson(it) }
+
+    private fun buildStatusJson(call: Call): JSONObject {
+        val rawState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            call.details?.state ?: Call.STATE_NEW
+        } else {
+            @Suppress("DEPRECATION")
+            call.state
+        }
+        val stateName = when (rawState) {
+            Call.STATE_RINGING -> "ringing_incoming"
+            Call.STATE_DIALING, Call.STATE_CONNECTING -> "dialing"
+            Call.STATE_ACTIVE -> "active"
+            Call.STATE_HOLDING -> "holding"
+            Call.STATE_DISCONNECTED, Call.STATE_DISCONNECTING -> "disconnected"
+            else -> "idle"
+        }
+        val num = call.details?.handle?.schemeSpecificPart ?: "Unknown"
+        val resolvedName = call.details?.callerDisplayName?.takeIf { it.isNotEmpty() }
+            ?: ContactsSmsProvider(this).lookupContactName(num)
+        return JSONObject().apply {
+            put("callId", "${call.hashCode()}-$num")
+            put("number", num)
+            resolvedName?.let { put("contactName", it) }
+            put("state", stateName)
+            put("isMuted", isMuted)
+            put("audioRoute", currentRoute)
+            put("startedAt", call.details?.creationTimeMillis ?: System.currentTimeMillis())
+            connectedAtMs?.let { put("connectedAt", it) }
+            put("dialerRoleHeld", true)
+            put("capabilitySource", "incall_service")
+            put("cellularAudioSupportedOnMac", false)
+            put("cellularAudioNote", cellularNote)
+        }
     }
 
     private fun emitIdleStatus(call: Call) {
@@ -145,6 +192,8 @@ class BridgeInCallService : InCallService() {
             put("isMuted", false)
             put("audioRoute", currentRoute)
             put("startedAt", System.currentTimeMillis())
+            put("dialerRoleHeld", true)
+            put("capabilitySource", "incall_service")
             put("cellularAudioSupportedOnMac", false)
             put("cellularAudioNote", cellularNote)
         }

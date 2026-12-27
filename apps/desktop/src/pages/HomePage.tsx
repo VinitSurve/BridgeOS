@@ -16,6 +16,7 @@ import type {
   DeviceIdentity,
   DeviceTelemetry,
   PairedDeviceRecord,
+  RemoteIceDiagnostics,
   TransportMode,
 } from "@bridgeos/shared-types";
 import type {
@@ -37,6 +38,8 @@ interface HomePageProps {
   adbDevices: AdbDeviceInfo[];
   lanDevices: DiscoveredLanDevice[];
   pairedDevices: PairedDeviceRecord[];
+  remotePeerOnline: Record<string, boolean>;
+  remoteIceDiag: RemoteIceDiagnostics | null;
   auditLogs: AuditLogEntry[];
   pairingOffer: PairingQrOffer | null;
   signalingUrl: string;
@@ -61,6 +64,8 @@ export function HomePage({
   adbDevices,
   lanDevices,
   pairedDevices,
+  remotePeerOnline,
+  remoteIceDiag,
   auditLogs,
   pairingOffer,
   signalingUrl,
@@ -384,26 +389,41 @@ export function HomePage({
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
                 {pairedDevices
                   .filter((p) => !p.revoked)
-                  .map((p) => (
-                    <div
-                      key={p.deviceId}
-                      style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{p.deviceName}</div>
-                        <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {p.fingerprint.slice(0, 17)}...
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => onConnectRemote(p.deviceId)}
+                  .map((p) => {
+                    const online = Boolean(remotePeerOnline[p.deviceId]);
+                    return (
+                      <div
+                        key={p.deviceId}
+                        style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, gap: 8 }}
                       >
-                        Connect Remote
-                      </button>
-                    </div>
-                  ))}
+                        <div>
+                          <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                            {p.deviceName}
+                            <span className={`pill ${online ? "ok" : ""}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+                              {online ? "Online on Cloudflare" : "Waiting on Phone"}
+                            </span>
+                          </div>
+                          <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {p.fingerprint.slice(0, 17)}...
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => onConnectRemote(p.deviceId)}
+                        >
+                          Connect Remote
+                        </button>
+                      </div>
+                    );
+                  })}
+                {remoteIceDiag && (
+                  <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                    ICE: {remoteIceDiag.iceConnectionState} · DC: {remoteIceDiag.dataChannelState}
+                    {remoteIceDiag.candidateType ? ` · Candidate: ${remoteIceDiag.candidateType} (${remoteIceDiag.transportProtocol ?? "udp"})` : ""}
+                    {` · TURN: ${remoteIceDiag.turnConfigured ? "Configured" : "Free STUN only"}`}
+                  </div>
+                )}
               </div>
             )}
           </div>

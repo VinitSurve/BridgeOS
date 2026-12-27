@@ -123,6 +123,11 @@ class MainActivity : ComponentActivity() {
         handleProjectionIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        bridgeService?.clipboardSync?.pushCurrentClipboardIfChanged()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         try {

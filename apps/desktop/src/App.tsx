@@ -3,6 +3,7 @@ import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
   MAX_FILE_CHUNK_BYTES,
+  MAX_WEBRTC_FILE_CHUNK_BYTES,
   PROTOCOL_VERSION,
   type RemoteInputEvent,
   verifyAndDecodeEnvelope,
@@ -22,6 +23,7 @@ import type {
   MediaItem,
   MirrorDiagnostics,
   PairedDeviceRecord,
+  RemoteIceDiagnostics,
   SmsMessage,
   SmsThread,
   TransportMode,
@@ -40,6 +42,7 @@ import {
   DEFAULT_BRIDGE_SETTINGS,
   type DiscoveredLanDevice,
   type PairingQrOffer,
+  RemotePresenceMonitor,
   RemoteWebRtcController,
   type ScrcpyStatus,
   type SessionAuthState,
@@ -101,6 +104,12 @@ export function App() {
 
   const [scrcpyStatus, setScrcpyStatus] = useState<ScrcpyStatus | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [remoteAudioStream, setRemoteAudioStream] = useState<MediaStream | null>(null);
+  const [remotePeerOnline, setRemotePeerOnline] = useState<Record<string, boolean>>({});
+  const [remoteConnecting, setRemoteConnecting] = useState(false);
+  const [remoteIceDiag, setRemoteIceDiag] = useState<RemoteIceDiagnostics | null>(null);
+  const [callActionFeedback, setCallActionFeedback] = useState<string | undefined>();
+  const [voipActive, setVoipActive] = useState(false);
   const [remoteDiagnostics, setRemoteDiagnostics] = useState<Partial<MirrorDiagnostics>>({});
   const [remoteControlActive, setRemoteControlActive] = useState(false);
   const [mirrorStatusNote, setMirrorStatusNote] = useState<string>("");
@@ -122,6 +131,9 @@ export function App() {
   const replayGuardRef = useRef(new ReplayGuard());
   const lastClipboardHashRef = useRef<string>("");
   const rtcRef = useRef<RemoteWebRtcController | null>(null);
+  const voipAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const lastNotifiedCallIdRef = useRef<string>("");
+  const lastAutoRemoteAttemptRef = useRef<number>(0);
   const pairedRef = useRef<PairedDeviceRecord[]>([]);
   const identityRef = useRef<DeviceIdentity | null>(null);
   const settingsRef = useRef<BridgeSettings>(settings);
@@ -130,7 +142,13 @@ export function App() {
   const adbDevicesRef = useRef<AdbDeviceInfo[]>([]);
   const scrcpyRunningRef = useRef(false);
   const transferFlagsRef = useRef<Map<string, "active" | "paused" | "cancelled">>(new Map());
-  const lastTargetRef = useRef<{ mode: "usb"; serial: string } | { mode: "lan"; host: string; port: number } | null>(null);
+  const fileInboundChainRef = useRef<Promise<void>>(Promise.resolve());
+  const lastTargetRef = useRef<
+    | { mode: "usb"; serial: string }
+    | { mode: "lan"; host: string; port: number }
+    | { mode: "remote"; deviceId: string }
+    | null
+  >(null);
   const manualDisconnectRef = useRef<boolean>(false);
   const rttMsRef = useRef<number | undefined>(undefined);
 
@@ -388,13 +406,21 @@ export function App() {
           })
           .catch(() => {});
         await refreshLocalState();
+        if (settingsRef.current.customTurnUrls.trim()) {
+          await sendMessageRef.current("session.turn_config", {
+            urls: settingsRef.current.customTurnUrls.trim(),
+            username: settingsRef.current.customTurnUsername,
+            credential: settingsRef.current.customTurnCredential,
+          }).catch(() => {});
+        }
         await Promise.allSettled([
-          sendMessage("files.list_req", { path: "/" }),
-          sendMessage("notifications.snapshot", { request: true }),
-          sendMessage("media.gallery_req", { limit: 60 }),
-          sendMessage("contacts.list_req", {}),
-          sendMessage("calls.logs_req", {}),
-          sendMessage("sms.threads_req", {}),
+          sendMessageRef.current("files.list_req", { path: "/" }),
+          sendMessageRef.current("notifications.snapshot", { request: true }),
+          sendMessageRef.current("media.gallery_req", { limit: 60 }),
+          sendMessageRef.current("contacts.list_req", {}),
+          sendMessageRef.current("calls.logs_req", {}),
+          sendMessageRef.current("calls.status_req", {}),
+          sendMessageRef.current("sms.threads_req", {}),
         ]);
         break;
       }
@@ -418,6 +444,7 @@ export function App() {
         const verifiedOk = Boolean(payload.verified);
         const actual = typeof payload.sha256 === "string" ? payload.sha256 : undefined;
         if (tid) {
+          const errMsg = typeof payload.error === "string" ? payload.error : "Remote SHA-256 verification failed";
           setTransfers((prev) =>
             prev.map((t) =>
               t.transferId === tid
@@ -425,7 +452,7 @@ export function App() {
                     ...t,
                     status: verifiedOk ? "completed" : "failed",
                     ...(actual ? { sha256Actual: actual } : {}),
-                    ...(verifiedOk ? {} : { errorMessage: "Remote SHA-256 verification failed" }),
+                    ...(verifiedOk ? {} : { errorMessage: errMsg }),
                   }
                 : t,
             ),
@@ -444,58 +471,66 @@ export function App() {
         const totalBytes = Number(payload.totalBytes ?? 0);
         const dataB64 = String(payload.dataB64 ?? "");
         const isFirst = offset === 0;
-        const destDir = await desktopApi.getDefaultDownloadsDir();
-        const savedPath = await desktopApi.writeDownloadChunkB64(
-          destDir,
-          fileName,
-          offset,
-          dataB64,
-          isFirst,
-        );
-        const chunkBytes = Math.floor((dataB64.length * 3) / 4);
-        setTransfers((prev) =>
-          prev.map((t) =>
-            t.transferId === transferId
-              ? {
-                  ...t,
-                  localPath: savedPath,
-                  transferredBytes: Math.min(totalBytes, offset + chunkBytes),
-                  completedChunks: t.completedChunks + 1,
-                  status: "active",
-                  updatedAt: Date.now(),
-                }
-              : t,
-          ),
-        );
+        const job = fileInboundChainRef.current.then(async () => {
+          const destDir = await desktopApi.getDefaultDownloadsDir();
+          const savedPath = await desktopApi.writeDownloadChunkB64(
+            destDir,
+            fileName,
+            offset,
+            dataB64,
+            isFirst,
+          );
+          const chunkBytes = Math.floor((dataB64.length * 3) / 4);
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.transferId === transferId
+                ? {
+                    ...t,
+                    localPath: savedPath,
+                    transferredBytes: Math.min(totalBytes, offset + chunkBytes),
+                    completedChunks: t.completedChunks + 1,
+                    status: "active",
+                    updatedAt: Date.now(),
+                  }
+                : t,
+            ),
+          );
+        });
+        fileInboundChainRef.current = job.catch(() => {});
+        await job;
         break;
       }
       case "files.transfer_complete": {
         const transferId = String(payload.transferId ?? "");
         const expectedSha = typeof payload.sha256 === "string" ? payload.sha256 : "";
-        setTransfers((prev) =>
-          prev.map((t) => {
-            if (t.transferId !== transferId) return t;
-            if (t.direction === "download" && t.localPath && expectedSha) {
-              desktopApi.computeFileSha256(t.localPath).then(([actualSha]) => {
-                const ok = actualSha.toLowerCase() === expectedSha.toLowerCase();
-                setTransfers((curr) =>
-                  curr.map((item) =>
-                    item.transferId === transferId
-                      ? {
-                          ...item,
-                          sha256Expected: expectedSha,
-                          sha256Actual: actualSha,
-                          status: ok ? "completed" : "failed",
-                          ...(ok ? {} : { errorMessage: "SHA-256 verification mismatch!" }),
-                        }
-                      : item,
-                  ),
-                );
-              });
-            }
-            return { ...t, status: "verifying", updatedAt: Date.now() };
-          }),
-        );
+        const finishJob = fileInboundChainRef.current.then(() => {
+          setTransfers((prev) =>
+            prev.map((t) => {
+              if (t.transferId !== transferId) return t;
+              if (t.direction === "download" && t.localPath && expectedSha) {
+                desktopApi.computeFileSha256(t.localPath).then(([actualSha]) => {
+                  const ok = actualSha.toLowerCase() === expectedSha.toLowerCase();
+                  setTransfers((curr) =>
+                    curr.map((item) =>
+                      item.transferId === transferId
+                        ? {
+                            ...item,
+                            sha256Expected: expectedSha,
+                            sha256Actual: actualSha,
+                            status: ok ? "completed" : "failed",
+                            ...(ok ? {} : { errorMessage: "SHA-256 verification mismatch!" }),
+                          }
+                        : item,
+                    ),
+                  );
+                });
+              }
+              return { ...t, status: "verifying", updatedAt: Date.now() };
+            }),
+          );
+        });
+        fileInboundChainRef.current = finishJob.catch(() => {});
+        await finishJob;
         break;
       }
       case "media.gallery_res":
@@ -566,9 +601,42 @@ export function App() {
       case "calls.logs_res":
         if (Array.isArray(payload.logs)) setCallLogs(payload.logs as CallLogEntry[]);
         break;
-      case "calls.status":
-        setActiveCall(payload as unknown as ActiveCallStatus);
+      case "calls.status": {
+        const nextCall = payload as unknown as ActiveCallStatus;
+        setActiveCall(nextCall);
+        if (
+          nextCall.state === "ringing_incoming" &&
+          nextCall.callId &&
+          lastNotifiedCallIdRef.current !== nextCall.callId
+        ) {
+          lastNotifiedCallIdRef.current = nextCall.callId;
+          if (settingsRef.current.notificationsEnabled && isTauriRuntime()) {
+            import("@tauri-apps/plugin-notification")
+              .then(({ sendNotification }) => {
+                sendNotification({
+                  title: "Incoming Call on Android",
+                  body: nextCall.contactName
+                    ? `${nextCall.contactName} (${nextCall.number})`
+                    : nextCall.number || "Incoming Cellular Call",
+                });
+              })
+              .catch(() => {});
+          }
+        }
         break;
+      }
+      case "calls.action_res": {
+        const ok = Boolean(payload.ok);
+        const action = String(payload.action ?? "call");
+        const src = String(payload.source ?? "");
+        const err = typeof payload.error === "string" ? payload.error : "";
+        setCallActionFeedback(
+          ok
+            ? `${action.toUpperCase()} executed via ${src}`
+            : `${action.toUpperCase()} failed: ${err || "Denied or no active call"}`,
+        );
+        break;
+      }
       case "sms.threads_res":
         if (Array.isArray(payload.threads)) setSmsThreads(payload.threads as SmsThread[]);
         break;
@@ -723,6 +791,9 @@ export function App() {
       desktopApi.listDiscoveredLan().then(setLanDevices).catch(() => {});
       if (rtcRef.current) {
         rtcRef.current.getStatsSummary().then(setRemoteDiagnostics).catch(() => {});
+        rtcRef.current.getIceDiagnostics().then(setRemoteIceDiag).catch(() => {});
+      } else {
+        setRemoteIceDiag(null);
       }
     }, 1500);
 
@@ -780,7 +851,7 @@ export function App() {
     };
   }, [authState, sendMessage, transportMode]);
 
-  // Periodic RTT ping (authenticated only) & bounded auto-reconnect on unexpected drop
+  // Auto-reconnect on unexpected transport drop (USB / LAN / Remote WebRTC) + Mac network switch/wake recovery
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (isAuthenticatedSession(transportMode, authState)) {
@@ -809,8 +880,15 @@ export function App() {
           const target = lastTargetRef.current;
           if (target.mode === "usb") {
             await desktopApi.connectUsbBridge(target.serial);
-          } else {
+          } else if (target.mode === "lan") {
             await desktopApi.connectLanBridge(target.host, target.port);
+          } else {
+            await handleConnectRemote(target.deviceId);
+            await new Promise((r) => setTimeout(r, 9000));
+            if (cancelled) return;
+            if (transportModeRef.current === "disconnected") {
+              throw new Error("Remote WebRTC did not open within 9s");
+            }
           }
           return;
         } catch {
@@ -822,7 +900,98 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [sendMessage, settings.autoReconnect, transportMode]);
+  }, [authState, sendMessage, settings.autoReconnect, transportMode]);
+
+  // Listen to Mac network changes (online/offline) and Mac sleep/wake clock jumps for WebRTC recovery
+  useEffect(() => {
+    const onOnline = () => {
+      if (transportModeRef.current === "webrtc_direct" || transportModeRef.current === "webrtc_turn") {
+        rtcRef.current?.handleHostNetworkChange().catch(() => {});
+      }
+    };
+    let lastBeat = Date.now();
+    const wakeCheck = setInterval(() => {
+      const now = Date.now();
+      if (now - lastBeat > 15_000) {
+        if (transportModeRef.current === "webrtc_direct" || transportModeRef.current === "webrtc_turn") {
+          rtcRef.current?.handleHostNetworkChange().catch(() => {});
+        }
+      }
+      lastBeat = now;
+    }, 5000);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      clearInterval(wakeCheck);
+    };
+  }, []);
+
+  // Attach incoming WebRTC VoIP audio stream to hidden audio sink
+  useEffect(() => {
+    if (voipAudioElRef.current) {
+      voipAudioElRef.current.srcObject = remoteAudioStream;
+    }
+  }, [remoteAudioStream]);
+
+  // Background Cloudflare room presence monitor for cross-network auto-discovery
+  useEffect(() => {
+    if (!isTauriRuntime() || !identity || !settings.signalingUrl.trim()) return;
+    if (remoteConnecting || transportMode === "webrtc_direct" || transportMode === "webrtc_turn") return;
+
+    const monitors: RemotePresenceMonitor[] = [];
+    let cancelled = false;
+    const activeDevices = pairedDevices.filter((d) => !d.revoked);
+
+    Promise.all(
+      activeDevices.map(async (dev) => {
+        const roomId = await computeSignalingRoomId(identity.deviceId, dev.deviceId);
+        if (cancelled) return;
+        const mon = new RemotePresenceMonitor({
+          signalingUrl: settings.signalingUrl.trim(),
+          roomId,
+          localDeviceId: identity.deviceId,
+          targetDeviceId: dev.deviceId,
+          publicKeySpkiB64: identity.publicKeySpkiB64,
+          signFn: (canonical) => desktopApi.signCanonicalPayload(canonical),
+          onPresenceChange: (peerId, online) => {
+            setRemotePeerOnline((prev) => ({ ...prev, [peerId]: online }));
+          },
+        });
+        monitors.push(mon);
+        mon.start();
+      }),
+    ).catch(() => {});
+
+    return () => {
+      cancelled = true;
+      monitors.forEach((m) => m.stop());
+    };
+  }, [identity, pairedDevices, remoteConnecting, settings.signalingUrl, transportMode]);
+
+  // Automatic cross-network discovery & connection when USB/LAN are unavailable and phone is online on Cloudflare
+  useEffect(() => {
+    if (!isTauriRuntime() || !identity || !settings.signalingUrl.trim()) return;
+    if (!settings.autoReconnect || manualDisconnectRef.current || remoteConnecting) return;
+    if (transportMode !== "disconnected") return;
+    const hasReadyUsb = adbDevices.some((d) => d.state === "device");
+    if (hasReadyUsb || lanDevices.length > 0) return;
+
+    const onlinePeer = pairedDevices.find((d) => !d.revoked && remotePeerOnline[d.deviceId]);
+    if (!onlinePeer) return;
+    const now = Date.now();
+    if (now - lastAutoRemoteAttemptRef.current < 15_000) return;
+    lastAutoRemoteAttemptRef.current = now;
+    handleConnectRemote(onlinePeer.deviceId).catch(() => {});
+  }, [
+    adbDevices,
+    identity,
+    lanDevices.length,
+    pairedDevices,
+    remotePeerOnline,
+    settings.autoReconnect,
+    settings.signalingUrl,
+    transportMode,
+  ]);
 
   // Clipboard polling on Mac when sync enabled and authenticated
   useEffect(() => {
@@ -853,8 +1022,12 @@ export function App() {
   const handleEmergencyDisconnect = async () => {
     manualDisconnectRef.current = true;
     lastTargetRef.current = null;
+    setRemoteConnecting(false);
     rtcRef.current?.close();
     setRemoteStream(null);
+    setRemoteAudioStream(null);
+    setRemoteIceDiag(null);
+    setVoipActive(false);
     setRemoteControlActive(false);
     setDecodedMetrics(null);
     setMirrorStatusNote("");
@@ -873,12 +1046,21 @@ export function App() {
   const handleConnectRemote = async (targetDeviceId: string) => {
     if (!identity || !settings.signalingUrl.trim()) return;
     manualDisconnectRef.current = false;
+    lastTargetRef.current = { mode: "remote", deviceId: targetDeviceId };
+    setRemoteConnecting(true);
     rtcRef.current?.close();
     const ctrl = new RemoteWebRtcController({
       onControlMessage: handleInboundRawMessage,
       onRemoteStream: setRemoteStream,
+      onRemoteAudioStream: setRemoteAudioStream,
+      onPeerPresence: (online) =>
+        setRemotePeerOnline((prev) => ({ ...prev, [targetDeviceId]: online })),
       onStateChange: (mode, error) => {
+        if (mode === "disconnected" && error) {
+          setRemoteConnecting(false);
+        }
         setTransportMode(mode);
+        setTransportEndpoint(mode === "webrtc_turn" ? "Cloudflare + TURN Relay" : mode === "webrtc_direct" ? "Cloudflare + WebRTC P2P" : undefined);
         setAuthState(mode === "disconnected" ? "unauthenticated" : "authenticating");
         setAuthFailureCode(undefined);
         setTransportError(error);
@@ -915,7 +1097,8 @@ export function App() {
     const [sha256, totalBytes] = await desktopApi.computeFileSha256(picked);
     const fileName = picked.split("/").pop() || "upload.bin";
     const transferId = crypto.randomUUID();
-    const chunkSize = MAX_FILE_CHUNK_BYTES;
+    const isRemote = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
+    const chunkSize = isRemote ? MAX_WEBRTC_FILE_CHUNK_BYTES : MAX_FILE_CHUNK_BYTES;
     const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
 
     const entry: FileTransferState = {
@@ -950,6 +1133,13 @@ export function App() {
     for (let offset = 0, idx = 0; offset < totalBytes; offset += chunkSize, idx++) {
       while (transferFlagsRef.current.get(transferId) === "paused") {
         await new Promise((r) => setTimeout(r, 250));
+      }
+      if (isRemote && rtcRef.current) {
+        let waits = 0;
+        while (rtcRef.current.getDataChannelBufferedAmount() > 262_144 && waits < 300) {
+          await new Promise((r) => setTimeout(r, 30));
+          waits++;
+        }
       }
       if (transferFlagsRef.current.get(transferId) === "cancelled") {
         setTransfers((prev) =>
@@ -1025,21 +1215,29 @@ export function App() {
   };
 
   const handleDownloadFile = async (entry: FileEntry) => {
-    const safe = sanitizeRemotePath(entry.path);
-    if (!safe.ok) return;
+    const rawTarget = entry.contentUri || entry.path;
+    const isContentUri = rawTarget.startsWith("content://");
+    let remoteTarget = rawTarget;
+    if (!isContentUri) {
+      const safe = sanitizeRemotePath(entry.path);
+      if (!safe.ok) return;
+      remoteTarget = safe.normalized;
+    }
     const transferId = crypto.randomUUID();
+    const isRemote = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
+    const chunkSize = isRemote ? MAX_WEBRTC_FILE_CHUNK_BYTES : MAX_FILE_CHUNK_BYTES;
     setTransfers((prev) => [
       {
         transferId,
         direction: "download",
         fileName: entry.name,
-        remotePath: safe.normalized,
+        remotePath: remoteTarget,
         localPath: "",
         totalBytes: entry.sizeBytes,
         transferredBytes: 0,
-        chunkSize: MAX_FILE_CHUNK_BYTES,
+        chunkSize,
         completedChunks: 0,
-        totalChunks: Math.max(1, Math.ceil(entry.sizeBytes / MAX_FILE_CHUNK_BYTES)),
+        totalChunks: Math.max(1, Math.ceil(entry.sizeBytes / chunkSize)),
         status: "active",
         bytesPerSecond: 0,
         startedAt: Date.now(),
@@ -1050,7 +1248,7 @@ export function App() {
     await sendMessage("files.transfer_init", {
       transferId,
       direction: "download",
-      remotePath: safe.normalized,
+      remotePath: remoteTarget,
       fileName: entry.name,
     });
   };
@@ -1127,6 +1325,61 @@ export function App() {
       />
 
       <main className="main-area">
+        <audio ref={voipAudioElRef} autoPlay style={{ display: "none" }} />
+
+        {activeCall && activeCall.state !== "idle" && activeCall.state !== "disconnected" && (
+          <div
+            className="remote-banner"
+            style={{
+              background:
+                activeCall.state === "ringing_incoming"
+                  ? "linear-gradient(90deg, rgba(16,185,129,0.22), rgba(59,130,246,0.18))"
+                  : "rgba(59,130,246,0.15)",
+              borderColor: "var(--accent)",
+            }}
+          >
+            <span>
+              ● {activeCall.state === "ringing_incoming" ? "Incoming SIM Call" : `Call ${activeCall.state.toUpperCase()}`}
+              {" · "}
+              <strong>{activeCall.contactName || activeCall.number || "Unknown"}</strong>
+              {activeCall.contactName && activeCall.number ? ` (${activeCall.number})` : ""}
+            </span>
+            <div style={{ display: "flex", gap: 8 }}>
+              {activeCall.state === "ringing_incoming" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => sendMessage("calls.action_req", { type: "answer" })}
+                  >
+                    Answer
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => sendMessage("calls.action_req", { type: "reject" })}
+                  >
+                    Reject
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="btn" onClick={() => setActiveTab("phone")}>
+                    Open Phone
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => sendMessage("calls.action_req", { type: "end" })}
+                  >
+                    End Call
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
         {(remoteControlActive || scrcpyStatus?.running) && (
           <div className="remote-banner">
             <span>
@@ -1186,6 +1439,8 @@ export function App() {
               adbDevices={adbDevices}
               lanDevices={lanDevices}
               pairedDevices={pairedDevices}
+              remotePeerOnline={remotePeerOnline}
+              remoteIceDiag={remoteIceDiag}
               auditLogs={auditLogs}
               pairingOffer={pairingOffer}
               signalingUrl={settings.signalingUrl}
@@ -1199,6 +1454,8 @@ export function App() {
               onConnectUsb={async (serial) => {
                 try {
                   manualDisconnectRef.current = false;
+                  setRemoteConnecting(false);
+                  rtcRef.current?.close();
                   lastTargetRef.current = { mode: "usb", serial };
                   await desktopApi.connectUsbBridge(serial);
                 } catch (err) {
@@ -1208,6 +1465,8 @@ export function App() {
               onConnectLan={async (host, port) => {
                 try {
                   manualDisconnectRef.current = false;
+                  setRemoteConnecting(false);
+                  rtcRef.current?.close();
                   lastTargetRef.current = { mode: "lan", host, port };
                   await desktopApi.connectLanBridge(host, port);
                 } catch (err) {
@@ -1222,9 +1481,29 @@ export function App() {
           {activeTab === "phone" && (
             <PhonePage
               connected={connected}
+              transportMode={transportMode}
               contacts={contacts}
               activeCall={activeCall}
+              {...(callActionFeedback ? { callActionFeedback } : {})}
+              voipActive={voipActive}
               onRefreshContacts={() => sendMessage("contacts.list_req", {})}
+              onRefreshCallStatus={() => sendMessage("calls.status_req", {})}
+              onToggleVoip={async (enable) => {
+                if (enable) {
+                  const micOk = await rtcRef.current?.setVoipMicEnabled(true);
+                  await sendMessage("calls.action_req", { type: "voip_start" });
+                  setVoipActive(true);
+                  if (!micOk) {
+                    setCallActionFeedback(
+                      "VOIP_START receive-only: Mac microphone permission denied or unavailable",
+                    );
+                  }
+                } else {
+                  await rtcRef.current?.setVoipMicEnabled(false);
+                  await sendMessage("calls.action_req", { type: "voip_stop" });
+                  setVoipActive(false);
+                }
+              }}
               onCallAction={(action) => sendMessage("calls.action_req", action)}
             />
           )}

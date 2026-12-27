@@ -22,14 +22,18 @@ class ClipboardSyncManager(
     private var lastHash: String = ""
 
     private val listener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!enabled) return@OnPrimaryClipChangedListener
-        val clip = clipboard.primaryClip ?: return@OnPrimaryClipChangedListener
-        if (clip.itemCount == 0) return@OnPrimaryClipChangedListener
-        val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return@OnPrimaryClipChangedListener
+        pushCurrentClipboardIfChanged()
+    }
+
+    fun pushCurrentClipboardIfChanged(): Boolean {
+        if (!enabled) return false
+        val clip = clipboard.primaryClip ?: return false
+        if (clip.itemCount == 0) return false
+        val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return false
         val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_CLIPBOARD_BYTES) return@OnPrimaryClipChangedListener
+        if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_CLIPBOARD_BYTES) return false
         val hash = CryptoUtils.sha256Hex(bytes)
-        if (hash == lastHash) return@OnPrimaryClipChangedListener
+        if (hash == lastHash) return false
         lastHash = hash
         val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ?: false
@@ -37,6 +41,7 @@ class ClipboardSyncManager(
             false
         }
         onLocalClipboardChanged(text, hash, bytes.size, isSensitive)
+        return true
     }
 
     fun start() {

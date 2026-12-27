@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SIGNALING_URL,
+  assembleDataChannelFrame,
   computeSignalingRoomId,
   formatTelemetryMetric,
   isAuthenticatedSession,
   sanitizeRemotePath,
   sha256Hex,
+  splitDataChannelFrames,
 } from "../src/services/bridgeClient";
 import {
   buildAvccDescription,
@@ -309,5 +311,28 @@ describe("@bridgeos/desktop", () => {
     const pEnd = arb.onPinchEnd(3600);
     expect(pEnd.commands[0]).toMatchObject({ kind: "multi", active1: false, active2: false });
     expect(arb.onPointerDown(0.5, 0.5, 3680).commands).toEqual([]);
+  });
+
+  it("splits and reassembles large WebRTC DataChannel payloads cleanly below SCTP limits", () => {
+    const small = JSON.stringify({ type: "calls.status_req", payload: {} });
+    expect(splitDataChannelFrames(small)).toEqual([small]);
+
+    const large = JSON.stringify({
+      type: "files.transfer_chunk",
+      payload: { dataB64: "B".repeat(95_000) },
+    });
+    const frames = splitDataChannelFrames(large, 56 * 1024, 40_000);
+    expect(frames.length).toBeGreaterThan(2);
+    for (const f of frames) {
+      expect(new TextEncoder().encode(f).byteLength).toBeLessThanOrEqual(56 * 1024);
+    }
+
+    const buckets = new Map<string, { total: number; createdAt: number; parts: Map<number, string> }>();
+    let assembled: string | null = null;
+    for (const f of frames.slice().reverse()) {
+      assembled = assembleDataChannelFrame(f, buckets);
+    }
+    expect(assembled).toBe(large);
+    expect(buckets.size).toBe(0);
   });
 });

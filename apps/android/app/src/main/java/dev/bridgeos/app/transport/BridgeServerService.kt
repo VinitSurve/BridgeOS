@@ -5,12 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
@@ -20,9 +24,13 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
+import android.service.notification.NotificationListenerService
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import dev.bridgeos.app.clipboard.ClipboardSyncManager
 import dev.bridgeos.app.comms.BridgeInCallService
 import dev.bridgeos.app.comms.ContactsSmsProvider
@@ -31,6 +39,7 @@ import dev.bridgeos.app.crypto.CryptoUtils
 import dev.bridgeos.app.crypto.PairedMacRecord
 import dev.bridgeos.app.crypto.ReplayGuard
 import dev.bridgeos.app.mirror.BridgeAccessibilityService
+import dev.bridgeos.app.mirror.CustomTurnConfig
 import dev.bridgeos.app.mirror.RemoteMirrorManager
 import dev.bridgeos.app.mirror.ScreenH264Streamer
 import dev.bridgeos.app.notifications.BridgeNotificationListener
@@ -158,26 +167,145 @@ class BridgeServerService : Service() {
     private var wsServer: BridgeWsServer? = null
     private var activeClientSocket: org.java_websocket.WebSocket? = null
     private var pairingSocket: WebSocket? = null
+    @Volatile
     private var signalingSocket: WebSocket? = null
+    @Volatile
     private var activeMacId: String? = null
+    @Volatile
     private var signalingUrl: String = ""
+    @Volatile
+    private var manualRemoteStop: Boolean = false
+    @Volatile
+    private var lastNetworkSignature: String = ""
+    @Volatile
+    private var signalingBackoffAttempt: Int = 0
+    private var signalingReconnectJob: Job? = null
+    private var networkChangeDebounceJob: Job? = null
     private var telemetryJob: Job? = null
     private var discoveryJob: Job? = null
+
+    private val netPrefs by lazy {
+        getSharedPreferences("bridgeos_network_prefs", Context.MODE_PRIVATE)
+    }
+
+    // Companion call tracking fallback when system Dialer (e.g. Google/MIUI Dialer) holds ROLE_DIALER
+    @Volatile
+    private var fallbackCallId: String = ""
+    @Volatile
+    private var fallbackCallNumber: String = ""
+    @Volatile
+    private var fallbackContactName: String? = null
+    @Volatile
+    private var fallbackCallState: String = "idle"
+    @Volatile
+    private var fallbackStartedAt: Long = 0L
+    @Volatile
+    private var fallbackConnectedAt: Long? = null
+    @Volatile
+    private var fallbackMuted: Boolean = false
+    @Volatile
+    private var fallbackRoute: String = "earpiece"
 
     private val connectivityManager by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     }
 
+    private fun handleNetworkTopologyChange(network: Network?, lp: LinkProperties? = null) {
+        updateLanIpState()
+        val sig = buildString {
+            append(network?.networkHandle ?: 0L)
+            append("|")
+            append(lp?.interfaceName ?: "")
+            append("|")
+            append(lp?.linkAddresses?.joinToString(",") { it.address?.hostAddress ?: "" } ?: "")
+        }
+        if (sig == lastNetworkSignature && sig.isNotEmpty()) return
+        val hadNetworkBefore = lastNetworkSignature.isNotEmpty()
+        lastNetworkSignature = sig
+
+        networkChangeDebounceJob?.cancel()
+        networkChangeDebounceJob = scope.launch {
+            delay(450)
+            if (signalingUrl.isNotEmpty() && activeMacId != null && !manualRemoteStop) {
+                if (hadNetworkBefore) {
+                    Log.i(TAG, "[NET] Network changed ($sig) — refreshing Cloudflare signaling & ICE")
+                    signalingSocket?.close(1000, "network_switch")
+                    signalingSocket = null
+                    signalingBackoffAttempt = 0
+                    connectRemoteSignaling(signalingUrl, activeMacId, preserveActivePeer = true)
+                } else if (signalingSocket == null) {
+                    connectRemoteSignaling(signalingUrl, activeMacId, preserveActivePeer = true)
+                }
+            }
+        }
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            updateLanIpState()
-            if (signalingUrl.isNotEmpty() && activeMacId != null && signalingSocket == null) {
-                connectRemoteSignaling(signalingUrl)
-            }
+            val lp = try { connectivityManager.getLinkProperties(network) } catch (_: Exception) { null }
+            handleNetworkTopologyChange(network, lp)
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            handleNetworkTopologyChange(network, linkProperties)
         }
 
         override fun onLost(network: Network) {
             updateLanIpState()
+            if (mirrorManager.isDataChannelOpen()) {
+                mirrorManager.requestIceRestart()
+            }
+        }
+    }
+
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        @Suppress("DEPRECATION")
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            // Skip duplicate updates when full BridgeInCallService holds ROLE_DIALER
+            if (BridgeInCallService.instance != null) return
+
+            val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+            val incomingNum = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+                ?.takeIf { it.isNotBlank() }
+
+            val now = System.currentTimeMillis()
+            when (stateStr) {
+                TelephonyManager.EXTRA_STATE_RINGING -> {
+                    fallbackCallNumber = incomingNum ?: fallbackCallNumber.ifEmpty { "Incoming Call" }
+                    fallbackContactName = commsProvider.lookupContactName(fallbackCallNumber)
+                    if (fallbackCallState != "ringing_incoming") {
+                        fallbackCallId = "tel-$now"
+                        fallbackStartedAt = now
+                        fallbackConnectedAt = null
+                    }
+                    fallbackCallState = "ringing_incoming"
+                }
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                    if (!incomingNum.isNullOrBlank()) {
+                        fallbackCallNumber = incomingNum
+                        fallbackContactName = commsProvider.lookupContactName(incomingNum)
+                    } else if (fallbackCallNumber.isEmpty()) {
+                        fallbackCallNumber = "Cellular Call"
+                    }
+                    if (fallbackCallState != "active") {
+                        if (fallbackCallId.isEmpty()) fallbackCallId = "tel-$now"
+                        if (fallbackStartedAt == 0L) fallbackStartedAt = now
+                        fallbackConnectedAt = now
+                    }
+                    fallbackCallState = "active"
+                }
+                TelephonyManager.EXTRA_STATE_IDLE -> {
+                    fallbackCallState = "disconnected"
+                    fallbackConnectedAt = null
+                }
+            }
+            emitCurrentCallStatus()
+            if (stateStr == TelephonyManager.EXTRA_STATE_IDLE) {
+                fallbackCallId = ""
+                fallbackCallNumber = ""
+                fallbackContactName = null
+            }
         }
     }
 
@@ -223,6 +351,21 @@ class BridgeServerService : Service() {
                         put("note", note)
                     },
                 )
+            },
+            onDataChannelStateChanged = { open, mode, detail ->
+                if (open) {
+                    _state.value = _state.value.copy(
+                        activeTransport = mode,
+                        lastFailureCode = null,
+                        lastStatusNote = "WebRTC DataChannel open ($mode)",
+                    )
+                } else if (activeClientSocket?.isOpen != true) {
+                    _state.value = _state.value.copy(
+                        activeTransport = if (signalingSocket != null) "webrtc_signaling" else "disconnected",
+                        authState = "unauthenticated",
+                        lastStatusNote = detail ?: "WebRTC DataChannel disconnected",
+                    )
+                }
             },
         )
 
@@ -285,6 +428,22 @@ class BridgeServerService : Service() {
                 },
             )
         }
+        BridgeNotificationListener.onListenerReady = {
+            if (_state.value.authState == "authenticated") {
+                val items = BridgeNotificationListener.instance?.getSnapshotArray() ?: org.json.JSONArray()
+                sendSignedToActiveMac("notifications.snapshot", JSONObject().put("items", items))
+            }
+        }
+        if (BridgeNotificationListener.instance == null &&
+            NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+        ) {
+            try {
+                NotificationListenerService.requestRebind(
+                    ComponentName(this, BridgeNotificationListener::class.java),
+                )
+            } catch (_: Exception) {
+            }
+        }
 
         BridgeInCallService.onCallStatusChanged = { statusJson ->
             sendSignedToActiveMac("calls.status", statusJson)
@@ -295,7 +454,27 @@ class BridgeServerService : Service() {
         startLocalServerAndDiscovery()
         clipboardSync.start()
         try {
+            val curNet = connectivityManager.activeNetwork
+            val curLp = if (curNet != null) connectivityManager.getLinkProperties(curNet) else null
+            if (curNet != null) {
+                lastNetworkSignature = buildString {
+                    append(curNet.networkHandle)
+                    append("|")
+                    append(curLp?.interfaceName ?: "")
+                    append("|")
+                    append(curLp?.linkAddresses?.joinToString(",") { it.address?.hostAddress ?: "" } ?: "")
+                }
+            }
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                phoneStateReceiver,
+                IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
         } catch (_: Exception) {
         }
 
@@ -329,9 +508,15 @@ class BridgeServerService : Service() {
             connectivityManager.unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
         }
+        try {
+            unregisterReceiver(phoneStateReceiver)
+        } catch (_: Exception) {
+        }
         clipboardSync.stop()
         h264Streamer.stop("Service destroyed")
         mirrorManager.closeAll()
+        signalingReconnectJob?.cancel()
+        networkChangeDebounceJob?.cancel()
         telemetryJob?.cancel()
         discoveryJob?.cancel()
         try {
@@ -346,6 +531,8 @@ class BridgeServerService : Service() {
     }
 
     fun emergencyDisconnect() {
+        manualRemoteStop = true
+        signalingReconnectJob?.cancel()
         BridgeAccessibilityService.remoteSessionAuthorized = false
         h264Streamer.stop("Emergency disconnect")
         mirrorManager.closeAll()
@@ -355,9 +542,26 @@ class BridgeServerService : Service() {
         signalingSocket = null
         _state.value = _state.value.copy(
             activeTransport = "disconnected",
+            authState = "unauthenticated",
             connectedMacName = null,
             lastStatusNote = "Emergency disconnect triggered",
         )
+    }
+
+    fun getCustomTurnConfig(): CustomTurnConfig {
+        return CustomTurnConfig(
+            urls = netPrefs.getString("turn_urls", "") ?: "",
+            username = netPrefs.getString("turn_user", "") ?: "",
+            credential = netPrefs.getString("turn_cred", "") ?: "",
+        )
+    }
+
+    fun saveCustomTurnConfig(cfg: CustomTurnConfig) {
+        netPrefs.edit()
+            .putString("turn_urls", cfg.urls.trim())
+            .putString("turn_user", cfg.username.trim())
+            .putString("turn_cred", cfg.credential)
+            .apply()
     }
 
     fun approvePendingUsbPairing(onResult: (Boolean, String) -> Unit) {
@@ -605,9 +809,14 @@ class BridgeServerService : Service() {
         }
     }
 
-    fun connectRemoteSignaling(workerBaseUrl: String, peerMacId: String? = null) {
+    fun connectRemoteSignaling(
+        workerBaseUrl: String,
+        peerMacId: String? = null,
+        preserveActivePeer: Boolean = false,
+    ) {
         val base = workerBaseUrl.trim().removeSuffix("/")
         if (base.isEmpty()) return
+        manualRemoteStop = false
         signalingUrl = base
         val targetMac = peerMacId ?: crypto.listPairedMacs().firstOrNull { !it.revoked }?.deviceId ?: return
         activeMacId = targetMac
@@ -616,14 +825,18 @@ class BridgeServerService : Service() {
             listOf(myId.deviceId, targetMac).sorted().joinToString(":").toByteArray(Charsets.UTF_8),
         ).take(32)
 
+        val keepExistingPeer = preserveActivePeer && mirrorManager.hasActivePeerConnection()
+        signalingReconnectJob?.cancel()
         scope.launch {
-            val iceConfig = try {
-                val resp = httpClient.newCall(Request.Builder().url("$base/ice-config").build()).execute()
-                resp.body?.string()?.let { JSONObject(it) }
-            } catch (_: Exception) {
-                null
+            if (!keepExistingPeer) {
+                val iceConfig = try {
+                    val resp = httpClient.newCall(Request.Builder().url("$base/ice-config").build()).execute()
+                    resp.body?.string()?.let { JSONObject(it) }
+                } catch (_: Exception) {
+                    null
+                }
+                mirrorManager.startPeerConnection(iceConfig, getCustomTurnConfig())
             }
-            mirrorManager.startPeerConnection(iceConfig)
 
             val wsUrl = base.replaceFirst("http", "ws") + "/rooms/$roomId/ws"
             val req = Request.Builder().url(wsUrl).build()
@@ -632,16 +845,20 @@ class BridgeServerService : Service() {
                 req,
                 object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        signalingBackoffAttempt = 0
                         val reg = buildWorkerSignal("register", null, JSONObject().put("role", "phone"), includePubKey = true)
                         webSocket.send(reg)
                         _state.value = _state.value.copy(
-                            activeTransport = "webrtc_signaling",
+                            activeTransport = if (mirrorManager.isDataChannelOpen()) mirrorManager.currentTransportMode() else "webrtc_signaling",
                             lastStatusNote = "Registered on Cloudflare signaling room",
                         )
+                        if (keepExistingPeer) {
+                            mirrorManager.requestIceRestart()
+                        }
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        val obj = JSONObject(text)
+                        val obj = try { JSONObject(text) } catch (_: Exception) { return }
                         val msgType = obj.optString("type")
                         if (msgType == "registered") {
                             val peers = obj.optJSONArray("otherPeers")
@@ -654,6 +871,10 @@ class BridgeServerService : Service() {
                             sendSignalRelay("rtc.ready", JSONObject())
                             return
                         }
+                        if (msgType == "peer_offline") {
+                            _state.value = _state.value.copy(lastStatusNote = "Mac went offline on remote signaling")
+                            return
+                        }
                         if (msgType == "relayed") {
                             val payload = obj.optJSONObject("payload") ?: return
                             when (payload.optString("kind")) {
@@ -662,18 +883,49 @@ class BridgeServerService : Service() {
                                 "rtc.ice_candidate" -> payload.optJSONObject("candidate")?.let {
                                     mirrorManager.addRemoteIceCandidate(it)
                                 }
+                                "rtc.ice_restart" -> {
+                                    mirrorManager.requestIceRestart()
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (signalingSocket === webSocket) {
+                            signalingSocket = null
+                            if (code != 1000 && !manualRemoteStop) {
+                                scheduleSignalingReconnect()
                             }
                         }
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        signalingSocket = null
-                        _state.value = _state.value.copy(
-                            lastStatusNote = "Signaling disconnected: ${t.message}",
-                        )
+                        if (signalingSocket === webSocket || signalingSocket == null) {
+                            signalingSocket = null
+                            _state.value = _state.value.copy(
+                                lastStatusNote = "Signaling disconnected (${t.message ?: "network switch"}) — retrying...",
+                            )
+                            if (!manualRemoteStop) {
+                                scheduleSignalingReconnect()
+                            }
+                        }
                     }
                 },
             )
+        }
+    }
+
+    private fun scheduleSignalingReconnect() {
+        if (manualRemoteStop || signalingUrl.isBlank() || activeMacId == null) return
+        if (signalingReconnectJob?.isActive == true) return
+        val attempt = signalingBackoffAttempt++
+        val delayMs = minOf(30_000L, 2_000L shl attempt.coerceAtMost(4))
+        signalingReconnectJob = scope.launch {
+            delay(delayMs)
+            if (!manualRemoteStop && signalingSocket == null && signalingUrl.isNotBlank()) {
+                Log.i(TAG, "[NET] Attempting Cloudflare signaling reconnect (attempt ${attempt + 1})")
+                connectRemoteSignaling(signalingUrl, activeMacId, preserveActivePeer = true)
+            }
         }
     }
 
@@ -777,7 +1029,12 @@ class BridgeServerService : Service() {
 
         telemetryJob = scope.launch {
             while (isActive) {
-                if (activeClientSocket != null && _state.value.authState == "authenticated" && activeMacId != null) {
+                val hasTransport = activeClientSocket?.isOpen == true || mirrorManager.isDataChannelOpen()
+                if (hasTransport &&
+                    _state.value.authState == "authenticated" &&
+                    activeMacId != null &&
+                    !(state.value.activeTransport.startsWith("webrtc") && mirrorManager.isBackpressured())
+                ) {
                     sendSignedToActiveMac("device.telemetry", collectTelemetry())
                 }
                 delay(5000)
@@ -878,6 +1135,9 @@ class BridgeServerService : Service() {
             targetId = targetId,
             payload = fullPayload,
         )
+        if (state.value.activeTransport.startsWith("webrtc") && mirrorManager.isDataChannelOpen()) {
+            if (mirrorManager.sendDataChannelText(msg)) return
+        }
         val localSock = activeClientSocket
         if (localSock != null && localSock.isOpen) {
             try {
@@ -1000,7 +1260,7 @@ class BridgeServerService : Service() {
             }
             activeMacId = outerSenderId
             val myId = crypto.getOrCreateIdentity()
-            val transportMode = if (viaRemote) "webrtc_direct" else _state.value.activeTransport
+            val transportMode = if (viaRemote) mirrorManager.currentTransportMode() else _state.value.activeTransport
             _state.value = _state.value.copy(
                 connectedMacName = macRecord.deviceName,
                 activeTransport = transportMode,
@@ -1024,6 +1284,7 @@ class BridgeServerService : Service() {
                 },
             )
             sendSignedToActiveMac("device.telemetry", collectTelemetry())
+            emitCurrentCallStatus()
             Log.i(TAG, "[AUTH:$corrId] Authenticated Mac ${macRecord.deviceName} ($outerSenderId)")
             return
         }
@@ -1173,6 +1434,7 @@ class BridgeServerService : Service() {
                     val result = storageProvider.streamFileForDownload(
                         remotePathOrUri = remotePath,
                         startOffset = startOffset,
+                        chunkBytes = if (viaRemote) ProtocolConstants.MAX_WEBRTC_CHUNK_BYTES else ProtocolConstants.MAX_FILE_CHUNK_BYTES,
                         shouldContinue = {
                             transferControlState[transferId] != "cancelled" &&
                                 transferControlState[transferId] != "paused"
@@ -1197,6 +1459,19 @@ class BridgeServerService : Service() {
                                 put("transferId", transferId)
                                 put("totalBytes", result.first)
                                 put("sha256", result.second)
+                            },
+                        )
+                    } else if (
+                        transferControlState[transferId] != "paused" &&
+                        transferControlState[transferId] != "cancelled"
+                    ) {
+                        transferControlState.remove(transferId)
+                        sendSignedToActiveMac(
+                            "files.op_res",
+                            JSONObject().apply {
+                                put("transferId", transferId)
+                                put("verified", false)
+                                put("error", "Remote file unreadable or missing ($remotePath)")
                             },
                         )
                     }
@@ -1271,16 +1546,82 @@ class BridgeServerService : Service() {
                     JSONObject().put("logs", commsProvider.queryCallLogs()),
                 )
             }
+            "calls.status_req" -> {
+                emitCurrentCallStatus()
+            }
             "calls.action_req" -> {
-                when (p.optString("type")) {
-                    "dial" -> commsProvider.placeCall(p.optString("number", ""))
-                    "answer" -> BridgeInCallService.instance?.answer()
-                    "reject" -> BridgeInCallService.instance?.reject()
-                    "end" -> BridgeInCallService.instance?.end()
-                    "mute" -> BridgeInCallService.instance?.setMuteState(true)
-                    "unmute" -> BridgeInCallService.instance?.setMuteState(false)
-                    "audio_route" -> BridgeInCallService.instance?.selectRoute(p.optString("route", "earpiece"))
+                val actionType = p.optString("type")
+                val num = p.optString("number", "")
+                val route = p.optString("route", "earpiece")
+                val inCall = BridgeInCallService.instance
+                val actionRes: Result<Unit> = when (actionType) {
+                    "dial" -> commsProvider.placeCall(num).also {
+                        if (it.isSuccess && inCall == null) {
+                            fallbackCallId = "dial-${System.currentTimeMillis()}"
+                            fallbackCallNumber = num
+                            fallbackContactName = commsProvider.lookupContactName(num)
+                            fallbackCallState = "dialing"
+                            fallbackStartedAt = System.currentTimeMillis()
+                            emitCurrentCallStatus()
+                        }
+                    }
+                    "answer" -> if (inCall != null) { inCall.answer(); Result.success(Unit) }
+                        else commsProvider.acceptIncomingCallFallback()
+                    "reject" -> if (inCall != null) { inCall.reject(); Result.success(Unit) }
+                        else commsProvider.endOrRejectCallFallback()
+                    "end" -> if (inCall != null) { inCall.end(); Result.success(Unit) }
+                        else commsProvider.endOrRejectCallFallback()
+                    "mute" -> {
+                        fallbackMuted = true
+                        if (inCall != null) { inCall.setMuteState(true); Result.success(Unit) }
+                        else commsProvider.setMicMuteFallback(true)
+                    }
+                    "unmute" -> {
+                        fallbackMuted = false
+                        if (inCall != null) { inCall.setMuteState(false); Result.success(Unit) }
+                        else commsProvider.setMicMuteFallback(false)
+                    }
+                    "audio_route" -> {
+                        fallbackRoute = route
+                        if (inCall != null) { inCall.selectRoute(route); Result.success(Unit) }
+                        else commsProvider.setAudioRouteFallback(route)
+                    }
+                    "voip_start" -> {
+                        if (mirrorManager.startVoipAudio()) Result.success(Unit)
+                        else Result.failure(IllegalStateException("WebRTC peer not active or RECORD_AUDIO denied"))
+                    }
+                    "voip_stop" -> {
+                        mirrorManager.stopVoipAudio()
+                        Result.success(Unit)
+                    }
+                    else -> Result.failure(IllegalArgumentException("Unsupported call action: $actionType"))
                 }
+                if (inCall == null && (actionType == "mute" || actionType == "unmute" || actionType == "audio_route")) {
+                    emitCurrentCallStatus()
+                }
+                sendSignedToActiveMac(
+                    "calls.action_res",
+                    JSONObject().apply {
+                        put("action", actionType)
+                        put("ok", actionRes.isSuccess)
+                        put("source", if (inCall != null) "incall_service" else "telecom_fallback")
+                        actionRes.exceptionOrNull()?.message?.let { put("error", it) }
+                    },
+                )
+            }
+            "session.turn_config" -> {
+                val cfg = CustomTurnConfig(
+                    urls = p.optString("urls", ""),
+                    username = p.optString("username", ""),
+                    credential = p.optString("credential", ""),
+                )
+                saveCustomTurnConfig(cfg)
+                _state.value = _state.value.copy(
+                    lastStatusNote = if (cfg.isConfigured()) "Custom TURN server synced from Mac (local only)" else "Cleared custom TURN server",
+                )
+            }
+            "rtc.ice_restart" -> {
+                mirrorManager.requestIceRestart()
             }
             "sms.threads_req" -> {
                 sendSignedToActiveMac(
@@ -1374,6 +1715,9 @@ class BridgeServerService : Service() {
             targetId = activeMacId,
             payload = payload,
         )
+        if (state.value.activeTransport.startsWith("webrtc") && mirrorManager.isDataChannelOpen()) {
+            if (mirrorManager.sendDataChannelText(msg)) return
+        }
         val localSock = activeClientSocket
         if (localSock != null && localSock.isOpen) {
             try {
@@ -1416,8 +1760,34 @@ class BridgeServerService : Service() {
             getWifiIpAddress()?.let { put("ipAddress", it) }
             put("activeTransport", _state.value.activeTransport)
             put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
+            put("dialerRoleHeld", commsProvider.isDefaultDialer())
             put("updatedAt", System.currentTimeMillis())
         }
+    }
+
+    private fun emitCurrentCallStatus() {
+        val inCallJson = BridgeInCallService.instance?.currentStatusSnapshot()
+        if (inCallJson != null) {
+            sendSignedToActiveMac("calls.status", inCallJson)
+            return
+        }
+        val probe = commsProvider.probeCellularCallAudioSupport()
+        val dialerHeld = commsProvider.isDefaultDialer()
+        val statusJson = JSONObject().apply {
+            put("callId", fallbackCallId.ifEmpty { "idle" })
+            put("number", fallbackCallNumber)
+            fallbackContactName?.let { put("contactName", it) }
+            put("state", fallbackCallState)
+            put("isMuted", fallbackMuted)
+            put("audioRoute", fallbackRoute)
+            put("startedAt", if (fallbackStartedAt > 0L) fallbackStartedAt else System.currentTimeMillis())
+            fallbackConnectedAt?.let { put("connectedAt", it) }
+            put("dialerRoleHeld", dialerHeld)
+            put("capabilitySource", "telecom_fallback")
+            put("cellularAudioSupportedOnMac", false)
+            put("cellularAudioNote", probe.note)
+        }
+        sendSignedToActiveMac("calls.status", statusJson)
     }
 
     private fun updateLanIpState() {
