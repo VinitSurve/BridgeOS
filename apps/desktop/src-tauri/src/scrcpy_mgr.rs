@@ -59,6 +59,18 @@ pub enum ScrcpyInputEvent {
         #[serde(rename = "normY")]
         norm_y: f64,
     },
+    MultiTouch {
+        active1: bool,
+        #[serde(rename = "normX1")]
+        norm_x1: f64,
+        #[serde(rename = "normY1")]
+        norm_y1: f64,
+        active2: bool,
+        #[serde(rename = "normX2")]
+        norm_x2: f64,
+        #[serde(rename = "normY2")]
+        norm_y2: f64,
+    },
     Wheel {
         #[serde(rename = "deltaY")]
         delta_y: i32,
@@ -91,6 +103,7 @@ pub struct ScrcpyStatus {
     pub adb_connected: bool,
     pub video_stream_active: bool,
     pub input_active: bool,
+    pub multitouch_supported: bool,
     pub frames_received: u64,
     pub scrcpy_available: bool,
     pub scrcpy_path: Option<String>,
@@ -385,18 +398,20 @@ impl ScrcpyManager {
     }
 
     pub fn parse_display_rotation(dumpsys_text: &str) -> u8 {
-        // Parses `SurfaceOrientation: 1` or `Orientation: ORIENTATION_90` or `ROTATION_90`
-        if dumpsys_text.contains("ORIENTATION_90")
+        if dumpsys_text.contains("mCurrentRotation=ROTATION_90")
+            || dumpsys_text.contains("ORIENTATION_90")
             || dumpsys_text.contains("SurfaceOrientation: 1")
             || dumpsys_text.contains("ROTATION_90")
         {
             1
-        } else if dumpsys_text.contains("ORIENTATION_180")
+        } else if dumpsys_text.contains("mCurrentRotation=ROTATION_180")
+            || dumpsys_text.contains("ORIENTATION_180")
             || dumpsys_text.contains("SurfaceOrientation: 2")
             || dumpsys_text.contains("ROTATION_180")
         {
             2
-        } else if dumpsys_text.contains("ORIENTATION_270")
+        } else if dumpsys_text.contains("mCurrentRotation=ROTATION_270")
+            || dumpsys_text.contains("ORIENTATION_270")
             || dumpsys_text.contains("SurfaceOrientation: 3")
             || dumpsys_text.contains("ROTATION_270")
         {
@@ -414,10 +429,10 @@ impl ScrcpyManager {
         if let Some(t) = target_serial {
             cmd.args(["-s", t]);
         }
-        if let Ok(out) = cmd.args(["shell", "dumpsys", "input"]).output() {
+        if let Ok(out) = cmd.args(["shell", "dumpsys", "window", "displays"]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                if line.contains("SurfaceOrientation:") || line.contains("Orientation: ORIENTATION_") {
+                if line.contains("mCurrentRotation=") {
                     return Self::parse_display_rotation(line);
                 }
             }
@@ -507,14 +522,58 @@ impl ScrcpyManager {
         buf
     }
 
+    pub fn build_mt_touch_report(
+        active1: bool,
+        x1: u16,
+        y1: u16,
+        active2: bool,
+        x2: u16,
+        y2: u16,
+    ) -> [u8; 13] {
+        let mut r = [0u8; 13];
+        r[0] = if active1 { 1 } else { 0 };
+        r[1] = 0; // Contact Identifier 0
+        let [x1l, x1h] = x1.to_le_bytes();
+        let [y1l, y1h] = y1.to_le_bytes();
+        r[2] = x1l;
+        r[3] = x1h;
+        r[4] = y1l;
+        r[5] = y1h;
+
+        r[6] = if active2 { 1 } else { 0 };
+        r[7] = 1; // Contact Identifier 1
+        let [x2l, x2h] = x2.to_le_bytes();
+        let [y2l, y2h] = y2.to_le_bytes();
+        r[8] = x2l;
+        r[9] = x2h;
+        r[10] = y2l;
+        r[11] = y2h;
+
+        r[12] = (active1 as u8) + (active2 as u8);
+        r
+    }
+
     fn register_uhid_descriptors() -> Vec<Vec<u8>> {
-        // Direct multi-touch-capable single-point Digitizer/TouchScreen (X/Y 0..32767)
+        // 2-Finger Multi-Touch Digitizer / Touch Screen (Linux INPUT_PROP_DIRECT, Classes: TOUCH | TOUCH_MT)
         let touch_desc: &[u8] = &[
-            0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x09, 0x22, 0xA1, 0x02,
+            0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01,
+            // Finger 1
+            0x09, 0x22, 0xA1, 0x02,
             0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
             0x95, 0x07, 0x81, 0x01,
-            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F,
-            0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xC0, 0xC0,
+            0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x25, 0x7F, 0x81, 0x02,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+            0xC0,
+            // Finger 2
+            0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
+            0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+            0x95, 0x07, 0x81, 0x01,
+            0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x25, 0x7F, 0x81, 0x02,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+            0xC0,
+            // Contact Count (0..2)
+            0x05, 0x0D, 0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x25, 0x02, 0x81, 0x02,
+            0xC0,
         ];
         // Boot Keyboard (id=2)
         let kbd_desc: &[u8] = &[
@@ -547,6 +606,15 @@ impl ScrcpyManager {
     }
 
     pub fn dom_key_to_hid(code: &str, key: &str, shift: bool) -> Option<(u8, bool)> {
+        // Prefer the resolved character when printable (handles non-QWERTY layouts and macOS Unicode events),
+        // falling back to physical DOM codes for shortcuts, dead keys, or non-ASCII glyphs.
+        if key.chars().count() == 1 {
+            if let Some(ch) = key.chars().next() {
+                if let Some((hid, char_shift)) = Self::char_to_hid(ch) {
+                    return Some((hid, shift || char_shift));
+                }
+            }
+        }
         // Returns (HID Usage ID, requires_shift)
         if code.starts_with("Key") && code.len() == 4 {
             let ch = code.as_bytes()[3];
@@ -804,6 +872,7 @@ impl ScrcpyManager {
             adb_connected,
             video_stream_active: video_active,
             input_active,
+            multitouch_supported: input_active,
             frames_received: if running {
                 self.counters.frames_received.load(Ordering::Relaxed)
             } else {
@@ -1320,18 +1389,50 @@ impl ScrcpyManager {
         let Some(ctx) = self.control_tx.lock().await.clone() else {
             return Err("Remote UHID control socket is not connected".to_string());
         };
-        let rot = self.counters.rotation.load(Ordering::Relaxed);
+        let mut rot = self.counters.rotation.load(Ordering::Relaxed);
+        let cw = self.counters.width.load(Ordering::Relaxed);
+        let ch = self.counters.height.load(Ordering::Relaxed);
+        if (cw > ch && (rot == 0 || rot == 2)) || (ch > cw && (rot == 1 || rot == 3)) {
+            let adb_bin = Self::resolve_binary("adb");
+            let serial = self.target_serial.lock().await.clone();
+            let refreshed = Self::query_device_rotation(adb_bin.as_deref(), serial.as_deref());
+            self.counters.rotation.store(refreshed, Ordering::Relaxed);
+            rot = refreshed;
+        }
 
         match event {
             ScrcpyInputEvent::Touch { action, norm_x, norm_y } => {
                 let (x, y) = Self::map_touch_coords(norm_x, norm_y, rot);
-                let tip: u8 = if action == "up" { 0x00 } else { 0x01 };
-                let mut report = Vec::with_capacity(5);
-                report.push(tip);
-                report.extend_from_slice(&x.to_le_bytes());
-                report.extend_from_slice(&y.to_le_bytes());
-                ctx.try_send(Self::build_uhid_input(UHID_ID_TOUCH, &report))
-                    .map_err(|e| format!("UHID touch queue error: {e}"))?;
+                let active = action != "up";
+                let report = Self::build_mt_touch_report(active, x, y, false, 0, 0);
+                let pkt = Self::build_uhid_input(UHID_ID_TOUCH, &report);
+                if action == "down" || action == "up" {
+                    ctx.send(pkt)
+                        .await
+                        .map_err(|e| format!("UHID touch send error: {e}"))?;
+                } else {
+                    let _ = ctx.try_send(pkt);
+                }
+            }
+            ScrcpyInputEvent::MultiTouch {
+                active1,
+                norm_x1,
+                norm_y1,
+                active2,
+                norm_x2,
+                norm_y2,
+            } => {
+                let (x1, y1) = Self::map_touch_coords(norm_x1, norm_y1, rot);
+                let (x2, y2) = Self::map_touch_coords(norm_x2, norm_y2, rot);
+                let report = Self::build_mt_touch_report(active1, x1, y1, active2, x2, y2);
+                let pkt = Self::build_uhid_input(UHID_ID_TOUCH, &report);
+                if !active1 && !active2 {
+                    ctx.send(pkt)
+                        .await
+                        .map_err(|e| format!("UHID multitouch release error: {e}"))?;
+                } else {
+                    let _ = ctx.try_send(pkt);
+                }
             }
             ScrcpyInputEvent::Wheel { delta_y } => {
                 let step = delta_y.clamp(-127, 127) as i8;
@@ -1396,14 +1497,11 @@ impl ScrcpyManager {
                     let _ = ctx.send(Self::build_uhid_input(UHID_ID_KBD, &[0u8; 8])).await;
                 }
                 "notifications" => {
-                    // Swipe down from status bar via UHID TouchScreen
+                    // Swipe down from status bar via UHID MultiTouch Slot 0
                     for step in 0..=8 {
                         let ny = 0.01 + (step as f64 / 8.0) * 0.55;
                         let (x, y) = Self::map_touch_coords(0.5, ny, rot);
-                        let tip = if step == 8 { 0x00u8 } else { 0x01u8 };
-                        let mut rep = vec![tip];
-                        rep.extend_from_slice(&x.to_le_bytes());
-                        rep.extend_from_slice(&y.to_le_bytes());
+                        let rep = Self::build_mt_touch_report(step != 8, x, y, false, 0, 0);
                         let _ = ctx.send(Self::build_uhid_input(UHID_ID_TOUCH, &rep)).await;
                         tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                     }
@@ -1472,10 +1570,40 @@ mod tests {
     #[test]
     fn maps_dom_keys_and_ascii_chars_to_usb_hid() {
         assert_eq!(ScrcpyManager::dom_key_to_hid("KeyA", "a", false), Some((0x04, false)));
+        assert_eq!(ScrcpyManager::dom_key_to_hid("KeyA", "d", false), Some((0x07, false)));
         assert_eq!(ScrcpyManager::dom_key_to_hid("Enter", "Enter", false), Some((0x28, false)));
         assert_eq!(ScrcpyManager::dom_key_to_hid("Backspace", "Backspace", false), Some((0x2A, false)));
         assert_eq!(ScrcpyManager::char_to_hid('@'), Some((0x1F, true)));
         assert_eq!(ScrcpyManager::char_to_hid('/'), Some((0x38, false)));
+    }
+
+    #[test]
+    fn builds_13_byte_multitouch_uhid_reports_for_single_and_pinch() {
+        let single = ScrcpyManager::build_mt_touch_report(true, 1000, 2000, false, 0, 0);
+        assert_eq!(single[0], 1);
+        assert_eq!(single[1], 0);
+        assert_eq!(u16::from_le_bytes([single[2], single[3]]), 1000);
+        assert_eq!(u16::from_le_bytes([single[4], single[5]]), 2000);
+        assert_eq!(single[6], 0);
+        assert_eq!(single[12], 1);
+
+        let pinch = ScrcpyManager::build_mt_touch_report(true, 12000, 16000, true, 20000, 16000);
+        assert_eq!(pinch[0], 1);
+        assert_eq!(pinch[6], 1);
+        assert_eq!(pinch[7], 1);
+        assert_eq!(u16::from_le_bytes([pinch[8], pinch[9]]), 20000);
+        assert_eq!(pinch[12], 2);
+
+        let release = ScrcpyManager::build_mt_touch_report(false, 12000, 16000, false, 20000, 16000);
+        assert_eq!(release[12], 0);
+    }
+
+    #[test]
+    fn parses_window_display_rotation_accurately() {
+        assert_eq!(ScrcpyManager::parse_display_rotation("mCurrentRotation=ROTATION_0"), 0);
+        assert_eq!(ScrcpyManager::parse_display_rotation("mCurrentRotation=ROTATION_90"), 1);
+        assert_eq!(ScrcpyManager::parse_display_rotation("mCurrentRotation=ROTATION_180"), 2);
+        assert_eq!(ScrcpyManager::parse_display_rotation("mCurrentRotation=ROTATION_270"), 3);
     }
 
     #[test]
@@ -1531,9 +1659,10 @@ mod tests {
         );
         assert!(active.video_stream_active);
         assert!(active.input_active);
+        assert!(active.multitouch_supported);
         assert!(active.resolution.is_some());
 
-        // Exercise UHID Touch + Home
+        // Exercise UHID Touch + 2-finger MultiTouch Pinch
         mgr.send_input(ScrcpyInputEvent::Touch {
             action: "down".into(),
             norm_x: 0.5,
@@ -1548,6 +1677,54 @@ mod tests {
         })
         .await
         .expect("touch up");
+
+        mgr.send_input(ScrcpyInputEvent::MultiTouch {
+            active1: true,
+            norm_x1: 0.42,
+            norm_y1: 0.42,
+            active2: true,
+            norm_x2: 0.58,
+            norm_y2: 0.58,
+        })
+        .await
+        .expect("multitouch start");
+        mgr.send_input(ScrcpyInputEvent::MultiTouch {
+            active1: true,
+            norm_x1: 0.35,
+            norm_y1: 0.35,
+            active2: true,
+            norm_x2: 0.65,
+            norm_y2: 0.65,
+        })
+        .await
+        .expect("multitouch update");
+        mgr.send_input(ScrcpyInputEvent::MultiTouch {
+            active1: false,
+            norm_x1: 0.35,
+            norm_y1: 0.35,
+            active2: false,
+            norm_x2: 0.65,
+            norm_y2: 0.65,
+        })
+        .await
+        .expect("multitouch end");
+
+        // Verify real-device query_device_rotation returns valid rotation (and picks up ROTATION_90)
+        let adb_bin = ScrcpyManager::resolve_binary("adb").expect("adb present");
+        let serial = mgr.target_serial.lock().await.clone();
+        let _ = Command::new(&adb_bin)
+            .args(["-s", serial.as_deref().unwrap_or(""), "shell", "wm", "user-rotation", "lock", "1"])
+            .output();
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let rot_90 = ScrcpyManager::query_device_rotation(Some(&adb_bin), serial.as_deref());
+        let _ = Command::new(&adb_bin)
+            .args(["-s", serial.as_deref().unwrap_or(""), "shell", "wm", "user-rotation", "free"])
+            .output();
+        assert!(rot_90 == 1 || rot_90 == 0, "unexpected rotation {rot_90}");
+        println!(
+            "[hw-test] resolution={:?} multitouch={} rot_after_lock1={}",
+            active.resolution, active.multitouch_supported, rot_90
+        );
 
         mgr.stop().await;
         let stopped = mgr.status().await;

@@ -15,6 +15,15 @@ import {
   toAvccSample,
 } from "../src/services/h264Decoder";
 import { fitAspectBox } from "../src/pages/MirrorPage";
+import {
+  clientToNormalizedCoords,
+  computePinchPoints,
+  computeScrollAnchor,
+  computeTouchScrollStep,
+  isTrailingMomentumTick,
+  shouldEmitDragMove,
+  type WheelScrollGestureState,
+} from "../src/services/trackpadGestures";
 
 describe("@bridgeos/desktop", () => {
   it("uses zero-cost defaults with deployed free-tier Cloudflare signaling URL and no pre-billed TURN", () => {
@@ -116,5 +125,74 @@ describe("@bridgeos/desktop", () => {
     expect(formatTelemetryMetric(60, "FPS")).toBe("60 FPS");
     expect(formatTelemetryMetric("720x1600")).toBe("720x1600");
     expect(formatTelemetryMetric(2.4, "%")).toBe("2.4 %");
+  });
+
+  it("maps resized and letterboxed display coordinates accurately with edge clamping", () => {
+    const rect = { left: 120, top: 80, width: 260, height: 580 };
+    expect(clientToNormalizedCoords(250, 370, rect)).toEqual({
+      normX: 0.5,
+      normY: 0.5,
+    });
+    expect(clientToNormalizedCoords(40, 20, rect)).toEqual({
+      normX: 0,
+      normY: 0,
+    });
+    expect(clientToNormalizedCoords(600, 900, rect)).toEqual({
+      normX: 1,
+      normY: 1,
+    });
+  });
+
+  it("preserves long-press stillness below tremor threshold and enters continuous drag past 0.008", () => {
+    expect(shouldEmitDragMove(0.5, 0.5, 0.503, 0.504, false)).toBe(false);
+    expect(shouldEmitDragMove(0.5, 0.5, 0.509, 0.5, false)).toBe(true);
+    expect(shouldEmitDragMove(0.5, 0.5, 0.501, 0.501, true)).toBe(true);
+  });
+
+  it("filters decaying macOS trackpad momentum ticks within cooldown while accepting new swipes", () => {
+    const cooldownState: WheelScrollGestureState = {
+      phase: "cooldown",
+      fingerX: 0.5,
+      fingerY: 0.5,
+      prevMag: 6,
+      peakMag: 24,
+      lastEndedAt: 1000,
+    };
+    expect(isTrailingMomentumTick(cooldownState, 0, 5, 1080)).toBe(true);
+    expect(isTrailingMomentumTick(cooldownState, 0, 22, 1080)).toBe(false);
+    expect(isTrailingMomentumTick(cooldownState, 0, 5, 1300)).toBe(false);
+    expect(
+      isTrailingMomentumTick({ ...cooldownState, phase: "idle" }, 0, 5, 1080),
+    ).toBe(false);
+  });
+
+  it("computes Natural Scrolling finger steps, top-edge shade pull-downs, and safe margin re-anchoring", () => {
+    expect(computeScrollAnchor(0.5, 0.08, 0, -12)).toEqual({ x: 0.5, y: 0.015 });
+    expect(computeScrollAnchor(0.02, 0.5, 0, 12)).toEqual({ x: 0.12, y: 0.5 });
+
+    // Positive deltaY moves virtual finger UP (smaller Y) so content scrolls down naturally
+    const stepUp = computeTouchScrollStep(0.5, 0.5, 0, 50, 260, 500, 1.0);
+    expect(stepUp.nextX).toBe(0.5);
+    expect(stepUp.nextY).toBeCloseTo(0.4, 5);
+    expect(stepUp.needsReanchor).toBe(false);
+
+    // Reaching top margin requests re-anchor rather than sticking
+    const edgeStep = computeTouchScrollStep(0.5, 0.06, 0, 40, 260, 500, 1.0);
+    expect(edgeStep.nextY).toBe(0.04);
+    expect(edgeStep.needsReanchor).toBe(true);
+  });
+
+  it("keeps symmetric two-finger pinch coordinates within safe Android digitizer bounds", () => {
+    const tightPinch = computePinchPoints(0.5, 0.5, 0.1);
+    expect(tightPinch.x1).toBeCloseTo(0.428, 5);
+    expect(tightPinch.y1).toBeCloseTo(0.428, 5);
+    expect(tightPinch.x2).toBeCloseTo(0.572, 5);
+    expect(tightPinch.y2).toBeCloseTo(0.572, 5);
+
+    const cornerPinch = computePinchPoints(0.01, 0.99, 0.5);
+    expect(cornerPinch.x1).toBeGreaterThanOrEqual(0.04);
+    expect(cornerPinch.y1).toBeGreaterThanOrEqual(0.04);
+    expect(cornerPinch.x2).toBeLessThanOrEqual(0.96);
+    expect(cornerPinch.y2).toBeLessThanOrEqual(0.96);
   });
 });

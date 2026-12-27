@@ -53,6 +53,7 @@ export interface ScrcpyStatus {
   adbConnected: boolean;
   videoStreamActive: boolean;
   inputActive: boolean;
+  multitouchSupported: boolean;
   framesReceived: number;
   scrcpyAvailable: boolean;
   scrcpyPath?: string | null;
@@ -76,6 +77,15 @@ export interface ScrcpyStatus {
 
 export type ScrcpyInputEvent =
   | { kind: "touch"; action: "down" | "move" | "up"; normX: number; normY: number }
+  | {
+      kind: "multi_touch";
+      active1: boolean;
+      normX1: number;
+      normY1: number;
+      active2: boolean;
+      normX2: number;
+      normY2: number;
+    }
   | { kind: "wheel"; deltaY: number }
   | {
       kind: "key";
