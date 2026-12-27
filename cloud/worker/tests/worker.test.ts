@@ -258,4 +258,73 @@ describe("@bridgeos/worker", () => {
     await signaling.webSocketMessage(androidWs as unknown as WebSocket, pingAfterRevoke);
     expect(JSON.parse(androidWs.sent.at(-1)!).code).toBe("device_revoked");
   });
+
+  it("closes superseded sockets on network handoff, notifies peer_offline, and tolerates dead sockets on relay", async () => {
+    const { state, createSocket } = createFakeDoState();
+    const signaling = new BridgeSignalingDO(state, {} as Env);
+    const mac = await generateIdentityKeyPair();
+    const android = await generateIdentityKeyPair();
+
+    const macWs = createSocket();
+    const androidOldWs = createSocket();
+    const androidNewWs = createSocket();
+
+    await signaling.webSocketMessage(
+      macWs as unknown as WebSocket,
+      await makeSignedMsg({
+        type: "register",
+        senderId: "mac-1",
+        publicKeySpkiB64: mac.publicKeySpkiB64,
+        payload: { role: "desktop" },
+        privateKey: mac.privateKey,
+      }),
+    );
+
+    await signaling.webSocketMessage(
+      androidOldWs as unknown as WebSocket,
+      await makeSignedMsg({
+        type: "register",
+        senderId: "android-1",
+        publicKeySpkiB64: android.publicKeySpkiB64,
+        payload: { role: "phone" },
+        privateKey: android.privateKey,
+      }),
+    );
+
+    // Network switch: Android registers from mobile data with a new socket while old Wi-Fi socket was half-open
+    androidOldWs.send = () => {
+      throw new Error("stale Wi-Fi socket broken");
+    };
+    await signaling.webSocketMessage(
+      androidNewWs as unknown as WebSocket,
+      await makeSignedMsg({
+        type: "register",
+        senderId: "android-1",
+        publicKeySpkiB64: android.publicKeySpkiB64,
+        payload: { role: "phone" },
+        privateKey: android.privateKey,
+      }),
+    );
+    expect(androidOldWs.closed?.code).toBe(4000);
+
+    // Relay from Mac must still deliver to androidNewWs cleanly even if androidOldWs throws
+    await signaling.webSocketMessage(
+      macWs as unknown as WebSocket,
+      await makeSignedMsg({
+        type: "relay",
+        senderId: "mac-1",
+        targetId: "android-1",
+        payload: { kind: "rtc.renegotiate" },
+        privateKey: mac.privateKey,
+      }),
+    );
+    expect(JSON.parse(macWs.sent.at(-1)!).delivered).toBe(1);
+    expect(JSON.parse(androidNewWs.sent.at(-1)!).payload.kind).toBe("rtc.renegotiate");
+
+    // Closing the active socket notifies Mac via peer_offline
+    androidOldWs.serializeAttachment(null);
+    await signaling.webSocketClose(androidNewWs as unknown as WebSocket);
+    const macMsgs = macWs.sent.map((s) => JSON.parse(s) as { type?: string; deviceId?: string });
+    expect(macMsgs.some((m) => m.type === "peer_offline" && m.deviceId === "android-1")).toBe(true);
+  });
 });

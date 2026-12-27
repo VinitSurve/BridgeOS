@@ -12,6 +12,8 @@ export const MAX_CONTROL_MESSAGE_BYTES = 256 * 1024;
 export const MAX_DATA_MESSAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_CLIPBOARD_BYTES = 64 * 1024;
 export const MAX_FILE_CHUNK_BYTES = 256 * 1024;
+export const MAX_WEBRTC_FILE_CHUNK_BYTES = 32 * 1024;
+export const MAX_WEBRTC_DC_FRAGMENT_BYTES = 56 * 1024;
 
 const DATA_HEAVY_MESSAGE_TYPES = new Set<string>([
   "files.transfer_chunk",
@@ -37,6 +39,7 @@ export const MessageTypeSchema = z.enum([
   "session.revoke",
   "session.ping",
   "session.pong",
+  "session.turn_config",
   // Telemetry
   "device.telemetry",
   // Files & Media
@@ -72,6 +75,7 @@ export const MessageTypeSchema = z.enum([
   "sms.send_res",
   "calls.logs_req",
   "calls.logs_res",
+  "calls.status_req",
   "calls.status",
   "calls.action_req",
   "calls.action_res",
@@ -86,6 +90,7 @@ export const MessageTypeSchema = z.enum([
   "rtc.answer",
   "rtc.ice_candidate",
   "rtc.ice_restart",
+  "rtc.renegotiate",
 ]);
 
 export type MessageType = z.infer<typeof MessageTypeSchema>;

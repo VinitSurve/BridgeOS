@@ -142,4 +142,27 @@ describe("@bridgeos/protocol", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("supports cross-network call resync, renegotiation, and TURN config protocol messages", async () => {
+    const mac = await generateIdentityKeyPair();
+    const guard = new ReplayGuard();
+    const now = Date.now();
+    for (const type of ["calls.status_req", "rtc.renegotiate", "session.turn_config"] as const) {
+      const env = await createSignedEnvelope({
+        type,
+        senderId: "mac-1",
+        targetId: "android-1",
+        payload: { reason: "network_switch" },
+        privateKey: mac.privateKey,
+        timestamp: now,
+      });
+      const res = await verifyAndDecodeEnvelope({
+        rawJson: JSON.stringify(env),
+        senderPublicKeySpkiB64: mac.publicKeySpkiB64,
+        replayGuard: guard,
+        nowMs: now,
+      });
+      expect(res.ok).toBe(true);
+    }
+  });
 });

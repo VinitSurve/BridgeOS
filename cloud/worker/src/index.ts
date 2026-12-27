@@ -50,7 +50,10 @@ export function buildIceServers(env: Env): {
   iceServers: IceServerConfig[];
   turnConfigured: boolean;
 } {
-  const stunList = (env.STUN_URLS ?? "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302")
+  const stunList = (
+    env.STUN_URLS ??
+    "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"
+  )
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -225,6 +228,18 @@ export class BridgeSignalingDO extends DurableObject<Env> {
         now,
         expiresAt,
       );
+      // Replace any superseded stale socket from the same device (e.g., Wi-Fi -> mobile data handoff)
+      for (const oldSock of this.ctx.getWebSockets()) {
+        if (oldSock === ws) continue;
+        const oldAtt = oldSock.deserializeAttachment() as WsAttachment | null;
+        if (oldAtt?.deviceId === msg.senderId) {
+          try {
+            oldSock.close(4000, "superseded");
+          } catch {
+            // ignore dead socket
+          }
+        }
+      }
       const attachment: WsAttachment = {
         deviceId: msg.senderId,
         publicKeySpkiB64: pubKey,
@@ -232,11 +247,13 @@ export class BridgeSignalingDO extends DurableObject<Env> {
       };
       ws.serializeAttachment(attachment);
       await this.scheduleCleanupAlarm();
+      const seenPeers = new Set<string>();
       const otherPeers: string[] = [];
       for (const sock of this.ctx.getWebSockets()) {
         if (sock === ws) continue;
         const att = sock.deserializeAttachment() as WsAttachment | null;
-        if (att?.deviceId && att.deviceId !== msg.senderId) {
+        if (att?.deviceId && att.deviceId !== msg.senderId && !seenPeers.has(att.deviceId)) {
+          seenPeers.add(att.deviceId);
           otherPeers.push(att.deviceId);
           try {
             sock.send(
@@ -301,6 +318,7 @@ export class BridgeSignalingDO extends DurableObject<Env> {
         "rtc.answer",
         "rtc.ice_candidate",
         "rtc.ice_restart",
+        "rtc.renegotiate",
         "auth.challenge",
         "auth.response",
         "auth.ok",
@@ -317,15 +335,19 @@ export class BridgeSignalingDO extends DurableObject<Env> {
       for (const sock of this.ctx.getWebSockets()) {
         const att = sock.deserializeAttachment() as WsAttachment | null;
         if (att?.deviceId === msg.targetId) {
-          sock.send(
-            JSON.stringify({
-              type: "relayed",
-              fromDeviceId: msg.senderId,
-              timestamp: now,
-              payload: msg.payload,
-            }),
-          );
-          delivered++;
+          try {
+            sock.send(
+              JSON.stringify({
+                type: "relayed",
+                fromDeviceId: msg.senderId,
+                timestamp: now,
+                payload: msg.payload,
+              }),
+            );
+            delivered++;
+          } catch {
+            // skip dead half-open socket without aborting delivery to active socket
+          }
         }
       }
       ws.send(JSON.stringify({ type: "relay_ack", targetId: msg.targetId, delivered }));
@@ -333,10 +355,35 @@ export class BridgeSignalingDO extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
     try {
       ws.close();
     } catch {
       // ignore already-closed socket
+    }
+    if (att?.deviceId) {
+      const stillHasLive = this.ctx.getWebSockets().some((sock) => {
+        if (sock === ws) return false;
+        const otherAtt = sock.deserializeAttachment() as WsAttachment | null;
+        return otherAtt?.deviceId === att.deviceId;
+      });
+      if (!stillHasLive) {
+        const now = Date.now();
+        for (const sock of this.ctx.getWebSockets()) {
+          if (sock === ws) continue;
+          try {
+            sock.send(
+              JSON.stringify({
+                type: "peer_offline",
+                deviceId: att.deviceId,
+                timestamp: now,
+              }),
+            );
+          } catch {
+            // ignore dead socket
+          }
+        }
+      }
     }
   }
 
@@ -371,7 +418,7 @@ export class BridgeSignalingDO extends DurableObject<Env> {
 
   private allowRate(senderId: string): boolean {
     const now = Date.now();
-    const limit = Math.max(Number(this.env.RATE_LIMIT_MAX_PER_MIN ?? 120), 10);
+    const limit = Math.max(Number(this.env.RATE_LIMIT_MAX_PER_MIN ?? 300), 10);
     const entry = this.rateCounts.get(senderId);
     if (!entry || now - entry.windowStart >= RATE_WINDOW_MS) {
       this.rateCounts.set(senderId, { windowStart: now, count: 1 });

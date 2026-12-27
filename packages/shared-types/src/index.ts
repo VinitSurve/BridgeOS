@@ -58,6 +58,8 @@ export interface DeviceTelemetry {
   signalDbm?: number;
   ipAddress?: string;
   activeTransport: TransportMode;
+  accessibilityEnabled?: boolean;
+  dialerRoleHeld?: boolean;
   rttMs?: number;
   updatedAt: number;
 }
@@ -191,8 +193,20 @@ export interface ActiveCallStatus {
   audioRoute: CallAudioRoute;
   startedAt: number;
   connectedAt?: number;
+  dialerRoleHeld?: boolean;
+  capabilitySource?: "incall_service" | "telecom_fallback";
   cellularAudioSupportedOnMac: boolean;
   cellularAudioNote: string;
+}
+
+export interface RemoteIceDiagnostics {
+  iceConnectionState: string;
+  connectionState: string;
+  dataChannelState: string;
+  candidateType?: string;
+  transportProtocol?: string;
+  turnConfigured: boolean;
+  lastError?: string;
 }
 
 export interface MirrorConfig {
