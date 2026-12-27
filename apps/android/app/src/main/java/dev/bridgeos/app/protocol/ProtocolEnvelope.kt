@@ -11,8 +11,20 @@ import java.security.SecureRandom
 object ProtocolConstants {
     const val VERSION = 1
     const val MAX_CONTROL_BYTES = 256 * 1024
+    const val MAX_DATA_BYTES = 10 * 1024 * 1024
     const val MAX_CLIPBOARD_BYTES = 64 * 1024
     const val MAX_FILE_CHUNK_BYTES = 256 * 1024
+    val DATA_HEAVY_TYPES = setOf(
+        "files.transfer_chunk",
+        "files.list_res",
+        "media.gallery_res",
+        "media.preview_res",
+        "contacts.list_res",
+        "sms.threads_res",
+        "sms.messages_res",
+        "calls.logs_res",
+        "notifications.snapshot",
+    )
 }
 
 data class DecodedEnvelope(
@@ -82,13 +94,18 @@ object ProtocolCodec {
         crypto: CryptoManager,
         replayGuard: ReplayGuard,
     ): Result<DecodedEnvelope> {
-        if (rawJson.toByteArray(Charsets.UTF_8).size > ProtocolConstants.MAX_CONTROL_BYTES) {
+        val byteLen = rawJson.toByteArray(Charsets.UTF_8).size
+        if (byteLen > ProtocolConstants.MAX_DATA_BYTES) {
             return Result.failure(IllegalArgumentException("message_exceeds_max_size"))
         }
         val obj = try {
             JSONObject(rawJson)
         } catch (_: Exception) {
             return Result.failure(IllegalArgumentException("invalid_json"))
+        }
+        val msgType = obj.optString("type", "")
+        if (byteLen > ProtocolConstants.MAX_CONTROL_BYTES && !ProtocolConstants.DATA_HEAVY_TYPES.contains(msgType)) {
+            return Result.failure(IllegalArgumentException("message_exceeds_max_size"))
         }
 
         if (obj.optInt("v", -1) != ProtocolConstants.VERSION) {

@@ -2,7 +2,12 @@ package dev.bridgeos.app.mirror
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.DataChannel
@@ -37,6 +42,15 @@ class RemoteMirrorManager(
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var surfaceHelper: SurfaceTextureHelper? = null
+    private var currentMaxSize: Int = 720
+    private var currentFps: Int = 30
+    private var currentW: Int = 720
+    private var currentH: Int = 1600
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private val displayManager by lazy {
+        context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    }
 
     fun ensureFactory() {
         if (factory != null) return
@@ -190,8 +204,7 @@ class RemoteMirrorManager(
 
     fun startScreenCapture(
         projectionPermissionData: Intent,
-        width: Int = 720,
-        height: Int = 1600,
+        maxSize: Int = 720,
         fps: Int = 30,
         bitRateBps: Int = 4_000_000,
     ) {
@@ -199,6 +212,12 @@ class RemoteMirrorManager(
         val f = factory ?: return
         val pc = peerConnection ?: return
         stopScreenCapture()
+
+        currentMaxSize = maxSize.coerceIn(480, 1920)
+        currentFps = fps.coerceIn(15, 60)
+        val (w, h) = computeCaptureDimensions(currentMaxSize)
+        currentW = w
+        currentH = h
 
         screenCapturer = ScreenCapturerAndroid(
             projectionPermissionData,
@@ -212,24 +231,68 @@ class RemoteMirrorManager(
         surfaceHelper = SurfaceTextureHelper.create("BridgeCaptureThread", eglBase.eglBaseContext)
         videoSource = f.createVideoSource(true)
         screenCapturer?.initialize(surfaceHelper, context, videoSource?.capturerObserver)
-        screenCapturer?.startCapture(width.coerceIn(480, 1920), height.coerceIn(480, 2400), fps.coerceIn(15, 60))
+        screenCapturer?.startCapture(w, h, currentFps)
         videoTrack = f.createVideoTrack("BRIDGE_VIDEO", videoSource)
         val sender = pc.addTrack(videoTrack, listOf("BRIDGE_STREAM"))
         try {
             val params = sender.parameters
             for (enc in params.encodings) {
                 enc.maxBitrateBps = bitRateBps.coerceIn(500_000, 16_000_000)
-                enc.maxFramerate = fps.coerceIn(15, 60)
+                enc.maxFramerate = currentFps
             }
             sender.parameters = params
         } catch (_: Exception) {
         }
+        registerDisplayListener()
         BridgeAccessibilityService.remoteSessionAuthorized = true
-        onMirrorStateChanged(true, "Remote MediaProjection active (${width}x$height @ ${fps}fps)")
+        onMirrorStateChanged(true, "Remote MediaProjection active (${w}x$h @ ${currentFps}fps)")
+    }
+
+    private fun computeCaptureDimensions(maxSize: Int): Pair<Int, Int> {
+        val dm = DisplayMetrics()
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        val rawW = dm.widthPixels.coerceAtLeast(480)
+        val rawH = dm.heightPixels.coerceAtLeast(480)
+        val longEdge = maxOf(rawW, rawH)
+        val scale = if (longEdge > maxSize) maxSize.toDouble() / longEdge.toDouble() else 1.0
+        val w = (((rawW * scale).toInt()) / 16) * 16
+        val h = (((rawH * scale).toInt()) / 16) * 16
+        return w.coerceAtLeast(320) to h.coerceAtLeast(320)
+    }
+
+    private fun registerDisplayListener() {
+        displayListener?.let {
+            try { displayManager.unregisterDisplayListener(it) } catch (_: Exception) {}
+        }
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                val sc = screenCapturer ?: return
+                val (newW, newH) = computeCaptureDimensions(currentMaxSize)
+                if (newW != currentW || newH != currentH) {
+                    currentW = newW
+                    currentH = newH
+                    try {
+                        sc.changeCaptureFormat(newW, newH, currentFps)
+                        onMirrorStateChanged(true, "Rotated capture to ${newW}x$newH @ ${currentFps}fps")
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        displayListener = listener
+        displayManager.registerDisplayListener(listener, mainHandler)
     }
 
     fun stopScreenCapture() {
         BridgeAccessibilityService.remoteSessionAuthorized = false
+        displayListener?.let {
+            try { displayManager.unregisterDisplayListener(it) } catch (_: Exception) {}
+        }
+        displayListener = null
         try {
             screenCapturer?.stopCapture()
         } catch (_: Exception) {

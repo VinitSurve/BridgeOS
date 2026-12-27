@@ -80,6 +80,38 @@ describe("@bridgeos/protocol", () => {
       nowMs: now,
     });
     expect(sizeRes).toEqual({ ok: false, reason: "message_exceeds_max_size" });
+
+    // Bulk transfer/media payloads (> 256 KB, <= 10 MB) are accepted for data types,
+    // while control types remain capped at 256 KB.
+    const bigChunkEnv = await createSignedEnvelope({
+      type: "files.transfer_chunk",
+      senderId: "mac-1",
+      payload: { dataB64: "A".repeat(360 * 1024) },
+      privateKey: mac.privateKey,
+      timestamp: now,
+    });
+    const bigChunkRes = await verifyAndDecodeEnvelope({
+      rawJson: JSON.stringify(bigChunkEnv),
+      senderPublicKeySpkiB64: mac.publicKeySpkiB64,
+      replayGuard: new ReplayGuard(),
+      nowMs: now,
+    });
+    expect(bigChunkRes.ok).toBe(true);
+
+    const bigControlEnv = await createSignedEnvelope({
+      type: "session.ping",
+      senderId: "mac-1",
+      payload: { pad: "A".repeat(300 * 1024) },
+      privateKey: mac.privateKey,
+      timestamp: now,
+    });
+    const bigControlRes = await verifyAndDecodeEnvelope({
+      rawJson: JSON.stringify(bigControlEnv),
+      senderPublicKeySpkiB64: mac.publicKeySpkiB64,
+      replayGuard: new ReplayGuard(),
+      nowMs: now,
+    });
+    expect(bigControlRes).toEqual({ ok: false, reason: "message_exceeds_max_size" });
   });
 
   it("blocks path traversal and malicious path payloads", () => {

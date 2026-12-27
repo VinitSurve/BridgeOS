@@ -76,20 +76,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var pendingMaxSize: Int = 720
+    private var pendingMaxSize: Int = 1080
     private var pendingMaxFps: Int = 30
-    private var pendingBitRateBps: Int = 4_000_000
+    private var pendingBitRateBps: Int = 6_000_000
+    private var pendingStreamMode: String = "auto"
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK && res.data != null) {
             bridgeService?.startProjectionCapture(
-                res.data!!,
-                width = pendingMaxSize,
-                height = (pendingMaxSize * 20) / 9,
+                resultCode = res.resultCode,
+                resultData = res.data!!,
+                maxSize = pendingMaxSize,
                 fps = pendingMaxFps,
                 bitRateBps = pendingBitRateBps,
+                streamMode = pendingStreamMode,
             )
         }
     }
@@ -131,9 +133,10 @@ class MainActivity : ComponentActivity() {
 
     private fun handleProjectionIntent(intent: Intent?) {
         if (intent?.getBooleanExtra("request_media_projection", false) == true) {
-            pendingMaxSize = intent.getIntExtra("mirror_max_size", 720)
+            pendingMaxSize = intent.getIntExtra("mirror_max_size", 1080)
             pendingMaxFps = intent.getIntExtra("mirror_max_fps", 30)
-            pendingBitRateBps = intent.getIntExtra("mirror_bitrate_bps", 4_000_000)
+            pendingBitRateBps = intent.getIntExtra("mirror_bitrate_bps", 6_000_000)
+            pendingStreamMode = intent.getStringExtra("mirror_stream_mode") ?: "auto"
             requestMediaProjection()
         }
     }
@@ -378,16 +381,6 @@ fun BridgeAndroidApp(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
-                            activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        },
-                    ) {
-                        Text(
-                            if (BridgeNotificationListener.instance != null) "Notifications ✓"
-                            else "Enable Notifications",
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
                             activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                         },
                     ) {
@@ -396,12 +389,37 @@ fun BridgeAndroidApp(
                             else "Enable Accessibility",
                         )
                     }
+                    if (BridgeAccessibilityService.instance == null) {
+                        OutlinedButton(
+                            onClick = {
+                                val appInfoIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:${activity.packageName}")
+                                }
+                                activity.startActivity(appInfoIntent)
+                            },
+                        ) {
+                            Text("App Info (MIUI Restricted)")
+                        }
+                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        },
+                    ) {
+                        Text(
+                            if (BridgeNotificationListener.instance != null) "Notifications ✓"
+                            else "Enable Notifications",
+                        )
+                    }
                     OutlinedButton(onClick = onRequestMediaProjection) {
                         Text("Approve Screen Capture")
                     }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

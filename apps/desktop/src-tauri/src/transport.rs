@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{ipc::Channel, ipc::InvokeResponseBody, AppHandle, Emitter};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
@@ -41,6 +41,7 @@ pub struct TransportStatus {
 pub struct TransportManager {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     pairing_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
     status: Arc<Mutex<TransportStatus>>,
     discovered_lan: Arc<Mutex<Vec<DiscoveredLanDevice>>>,
 }
@@ -50,6 +51,7 @@ impl TransportManager {
         Self {
             tx: Arc::new(Mutex::new(None)),
             pairing_tx: Arc::new(Mutex::new(None)),
+            video_channel: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(TransportStatus {
                 connected: false,
                 mode: "disconnected".to_string(),
@@ -58,6 +60,10 @@ impl TransportManager {
             })),
             discovered_lan: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub async fn set_video_channel(&self, channel: Channel<InvokeResponseBody>) {
+        *self.video_channel.lock().await = Some(channel);
     }
 
     pub fn list_adb_devices(adb_bin: &str) -> Result<Vec<AdbDeviceInfo>, String> {
@@ -200,6 +206,7 @@ impl TransportManager {
 
         let status_ref = Arc::clone(&self.status);
         let tx_ref = Arc::clone(&self.tx);
+        let video_ch_ref = Arc::clone(&self.video_channel);
         let app_clone = app.clone();
 
         tauri::async_runtime::spawn(async move {
@@ -214,6 +221,11 @@ impl TransportManager {
                         match inbound {
                             Some(Ok(Message::Text(txt))) => {
                                 let _ = app_clone.emit("bridge://message", txt.to_string());
+                            }
+                            Some(Ok(Message::Binary(bin))) => {
+                                if let Some(ch) = video_ch_ref.lock().await.as_ref() {
+                                    let _ = ch.send(InvokeResponseBody::Raw(bin.to_vec()));
+                                }
                             }
                             Some(Ok(Message::Close(_))) | None => {
                                 break;

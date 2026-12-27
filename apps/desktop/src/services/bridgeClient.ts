@@ -478,6 +478,20 @@ export const desktopApi = {
     tauriInvoke<void>("send_transport_message", { messageJson }),
   sendPairingReply: (messageJson: string) =>
     tauriInvoke<void>("send_pairing_reply", { messageJson }),
+  subscribeVideoStream: async (onPacket: (packet: Uint8Array) => void): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    const { Channel, invoke } = await import("@tauri-apps/api/core");
+    const channel = new Channel<ArrayBuffer | Uint8Array | number[]>((msg) => {
+      if (msg instanceof ArrayBuffer) {
+        onPacket(new Uint8Array(msg));
+      } else if (msg instanceof Uint8Array) {
+        onPacket(msg);
+      } else if (Array.isArray(msg)) {
+        onPacket(new Uint8Array(msg));
+      }
+    });
+    await invoke("set_video_stream_channel", { channel });
+  },
 };
 
 export async function createSignedProtocolString(params: {

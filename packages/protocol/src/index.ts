@@ -9,8 +9,21 @@ import {
 
 export const PROTOCOL_VERSION = 1 as const;
 export const MAX_CONTROL_MESSAGE_BYTES = 256 * 1024;
+export const MAX_DATA_MESSAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_CLIPBOARD_BYTES = 64 * 1024;
 export const MAX_FILE_CHUNK_BYTES = 256 * 1024;
+
+const DATA_HEAVY_MESSAGE_TYPES = new Set<string>([
+  "files.transfer_chunk",
+  "files.list_res",
+  "media.gallery_res",
+  "media.preview_res",
+  "contacts.list_res",
+  "sms.threads_res",
+  "sms.messages_res",
+  "calls.logs_res",
+  "notifications.snapshot",
+]);
 
 export const MessageTypeSchema = z.enum([
   // Auth & Pairing
@@ -65,6 +78,7 @@ export const MessageTypeSchema = z.enum([
   // Remote Mirroring & Input
   "mirror.start_req",
   "mirror.stop_req",
+  "mirror.keyframe_req",
   "mirror.status",
   "mirror.input_event",
   // WebRTC Signaling
@@ -234,7 +248,10 @@ export async function verifyAndDecodeEnvelope(params: {
   | { ok: false; reason: string }
 > {
   const byteLength = new TextEncoder().encode(params.rawJson).byteLength;
-  if (byteLength > MAX_CONTROL_MESSAGE_BYTES) {
+  if (byteLength > MAX_DATA_MESSAGE_BYTES) {
+    return { ok: false, reason: "message_exceeds_max_size" };
+  }
+  if (byteLength > MAX_CONTROL_MESSAGE_BYTES && !params.rawJson.trimStart().startsWith("{")) {
     return { ok: false, reason: "message_exceeds_max_size" };
   }
 
@@ -243,6 +260,16 @@ export async function verifyAndDecodeEnvelope(params: {
     parsedJson = JSON.parse(params.rawJson);
   } catch {
     return { ok: false, reason: "invalid_json" };
+  }
+
+  const rawType =
+    typeof parsedJson === "object" &&
+    parsedJson !== null &&
+    typeof (parsedJson as { type?: unknown }).type === "string"
+      ? (parsedJson as { type: string }).type
+      : "";
+  if (byteLength > MAX_CONTROL_MESSAGE_BYTES && !DATA_HEAVY_MESSAGE_TYPES.has(rawType)) {
+    return { ok: false, reason: "message_exceeds_max_size" };
   }
 
   const parsed = ProtocolEnvelopeSchema.safeParse(parsedJson);

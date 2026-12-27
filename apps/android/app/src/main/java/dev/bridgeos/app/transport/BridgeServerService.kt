@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -20,6 +22,7 @@ import android.os.IBinder
 import android.os.StatFs
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import dev.bridgeos.app.clipboard.ClipboardSyncManager
 import dev.bridgeos.app.comms.BridgeInCallService
 import dev.bridgeos.app.comms.ContactsSmsProvider
@@ -29,6 +32,7 @@ import dev.bridgeos.app.crypto.PairedMacRecord
 import dev.bridgeos.app.crypto.ReplayGuard
 import dev.bridgeos.app.mirror.BridgeAccessibilityService
 import dev.bridgeos.app.mirror.RemoteMirrorManager
+import dev.bridgeos.app.mirror.ScreenH264Streamer
 import dev.bridgeos.app.notifications.BridgeNotificationListener
 import dev.bridgeos.app.protocol.PathSanitizer
 import dev.bridgeos.app.protocol.ProtocolCodec
@@ -128,6 +132,8 @@ class BridgeServerService : Service() {
         private set
     lateinit var mirrorManager: RemoteMirrorManager
         private set
+    lateinit var h264Streamer: ScreenH264Streamer
+        private set
 
     private val replayGuard = ReplayGuard()
     private val httpClient = OkHttpClient.Builder()
@@ -191,7 +197,11 @@ class BridgeServerService : Service() {
         mirrorManager = RemoteMirrorManager(
             context = this,
             onSignalOutbound = { kind, payload ->
-                sendSignalRelay(kind, payload)
+                if (signalingSocket != null) {
+                    sendSignalRelay(kind, payload)
+                } else if (activeClientSocket?.isOpen == true && _state.value.authState == "authenticated") {
+                    sendSignedToActiveMac(kind, payload)
+                }
             },
             onDataChannelMessage = { raw ->
                 scope.launch { handleInboundJson(raw, viaRemote = true) }
@@ -201,9 +211,55 @@ class BridgeServerService : Service() {
                     "mirror.status",
                     JSONObject().apply {
                         put("running", running)
+                        put("streamMode", "webrtc")
+                        put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
                         put("note", note)
                     },
                 )
+            },
+        )
+
+        h264Streamer = ScreenH264Streamer(
+            context = this,
+            onEncodedPacket = { packet ->
+                val sock = activeClientSocket
+                if (sock != null && sock.isOpen && _state.value.authState == "authenticated" && activeMacId != null) {
+                    try {
+                        sock.send(packet)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+            },
+            onStats = { width, height, fps, bitrateBps, encoderName ->
+                sendSignedToActiveMac(
+                    "mirror.status",
+                    JSONObject().apply {
+                        put("running", true)
+                        put("streamMode", "${_state.value.activeTransport}_h264")
+                        put("width", width)
+                        put("height", height)
+                        put("fps", fps)
+                        put("bitrateBps", bitrateBps)
+                        put("encoderName", encoderName)
+                        put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
+                        put("note", "Streaming H.264 ${width}x$height @ ${fps}fps ($encoderName)")
+                    },
+                )
+            },
+            onStopped = { reason ->
+                sendSignedToActiveMac(
+                    "mirror.status",
+                    JSONObject().apply {
+                        put("running", false)
+                        put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
+                        put("note", reason)
+                    },
+                )
+                promoteForegroundBaseNotification("Authenticated · ${_state.value.connectedMacName ?: "Ready"}")
             },
         )
 
@@ -222,7 +278,7 @@ class BridgeServerService : Service() {
         }
 
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Ready on port $WS_PORT"))
+        promoteForegroundBaseNotification("Ready on port $WS_PORT")
         startLocalServerAndDiscovery()
         clipboardSync.start()
         try {
@@ -261,6 +317,7 @@ class BridgeServerService : Service() {
         } catch (_: Exception) {
         }
         clipboardSync.stop()
+        h264Streamer.stop("Service destroyed")
         mirrorManager.closeAll()
         telemetryJob?.cancel()
         discoveryJob?.cancel()
@@ -275,6 +332,7 @@ class BridgeServerService : Service() {
 
     fun emergencyDisconnect() {
         BridgeAccessibilityService.remoteSessionAuthorized = false
+        h264Streamer.stop("Emergency disconnect")
         mirrorManager.closeAll()
         activeClientSocket?.close()
         activeClientSocket = null
@@ -635,13 +693,64 @@ class BridgeServerService : Service() {
     }
 
     fun startProjectionCapture(
+        resultCode: Int,
         resultData: Intent,
-        width: Int = 720,
-        height: Int = 1600,
+        maxSize: Int = 1080,
         fps: Int = 30,
-        bitRateBps: Int = 4_000_000,
+        bitRateBps: Int = 6_000_000,
+        streamMode: String = "auto",
     ) {
-        mirrorManager.startScreenCapture(resultData, width, height, fps, bitRateBps)
+        if (_state.value.authState != "authenticated" || activeMacId == null) {
+            Log.w(TAG, "[MIRROR] Rejected MediaProjection capture start because Mac session is not authenticated")
+            return
+        }
+        promoteForegroundMediaProjectionNotification("Screen mirroring live (${_state.value.connectedMacName ?: "Mac"})")
+
+        val useLocalH264 = (streamMode != "webrtc") && (activeClientSocket?.isOpen == true)
+        if (useLocalH264) {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpm.getMediaProjection(resultCode, resultData)
+            if (projection == null) {
+                Log.e(TAG, "[MIRROR] Failed to obtain MediaProjection instance")
+                return
+            }
+            mirrorManager.stopScreenCapture()
+            h264Streamer.start(
+                projection = projection,
+                maxSize = maxSize,
+                fps = fps,
+                bitRateBps = bitRateBps,
+            )
+        } else {
+            h264Streamer.stop("Switching to WebRTC stream")
+            mirrorManager.startScreenCapture(
+                projectionPermissionData = resultData,
+                maxSize = maxSize,
+                fps = fps,
+                bitRateBps = bitRateBps,
+            )
+        }
+    }
+
+    private fun promoteForegroundBaseNotification(text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(text), type)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification(text))
+        }
+    }
+
+    private fun promoteForegroundMediaProjectionNotification(text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(text), type)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification(text))
+        }
     }
 
     private fun startLocalServerAndDiscovery() {
@@ -710,13 +819,16 @@ class BridgeServerService : Service() {
         override fun onClose(conn: org.java_websocket.WebSocket?, code: Int, reason: String?, remote: Boolean) {
             if (activeClientSocket == conn) {
                 activeClientSocket = null
+                BridgeAccessibilityService.remoteSessionAuthorized = false
+                h264Streamer.stop("USB/LAN socket closed ($code)")
+                mirrorManager.stopScreenCapture()
                 Log.i(TAG, "[TRANSPORT] Active WebSocket closed code=$code")
                 _state.value = _state.value.copy(
                     activeTransport = "disconnected",
                     authState = "unauthenticated",
                     lastStatusNote = "Mac disconnected",
                 )
-                updateNotification("Ready on port $WS_PORT")
+                promoteForegroundBaseNotification("Ready on port $WS_PORT")
             }
         }
 
@@ -1176,23 +1288,49 @@ class BridgeServerService : Service() {
             }
             "mirror.start_req" -> {
                 // MediaProjection requires explicit user consent dialog on Android
-                val maxSize = p.optInt("maxSize", 720)
+                val maxSize = p.optInt("maxSize", 1080)
                 val maxFps = p.optInt("maxFps", 30)
-                val bitRateBps = p.optInt("bitRateBps", 4_000_000)
+                val bitRateBps = p.optInt("bitRateBps", 6_000_000)
+                val streamMode = p.optString("streamMode", "auto")
                 val intent = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     putExtra("request_media_projection", true)
                     putExtra("mirror_max_size", maxSize)
                     putExtra("mirror_max_fps", maxFps)
                     putExtra("mirror_bitrate_bps", bitRateBps)
+                    putExtra("mirror_stream_mode", streamMode)
                 }
                 startActivity(intent)
             }
             "mirror.stop_req" -> {
+                h264Streamer.stop("Stopped by Mac")
                 mirrorManager.stopScreenCapture()
             }
+            "mirror.keyframe_req" -> {
+                h264Streamer.resendCodecConfig()
+            }
+            "rtc.offer" -> {
+                mirrorManager.startPeerConnection(null)
+                mirrorManager.handleRemoteOffer(p.optString("sdp"))
+            }
+            "rtc.answer" -> {
+                mirrorManager.handleRemoteAnswer(p.optString("sdp"))
+            }
+            "rtc.ice_candidate" -> {
+                p.optJSONObject("candidate")?.let { mirrorManager.addRemoteIceCandidate(it) }
+            }
             "mirror.input_event" -> {
-                BridgeAccessibilityService.instance?.handleRemoteInput(p)
+                val handled = BridgeAccessibilityService.instance?.handleRemoteInput(p) == true
+                if (!handled && BridgeAccessibilityService.instance == null) {
+                    sendSignedToActiveMac(
+                        "mirror.status",
+                        JSONObject().apply {
+                            put("running", h264Streamer.isRunning())
+                            put("accessibilityEnabled", false)
+                            put("note", "Enable BridgeOS Accessibility Service on Android for touch/keyboard control.")
+                        },
+                    )
+                }
             }
         }
     }
@@ -1250,6 +1388,7 @@ class BridgeServerService : Service() {
             put("networkType", netType)
             getWifiIpAddress()?.let { put("ipAddress", it) }
             put("activeTransport", _state.value.activeTransport)
+            put("accessibilityEnabled", BridgeAccessibilityService.instance != null)
             put("updatedAt", System.currentTimeMillis())
         }
     }

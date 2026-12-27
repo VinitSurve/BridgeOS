@@ -284,6 +284,15 @@ async fn send_pairing_reply(
 }
 
 #[tauri::command]
+async fn set_video_stream_channel(
+    state: State<'_, AppState>,
+    channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    state.transport_mgr.set_video_channel(channel).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn list_discovered_lan(state: State<'_, AppState>) -> Result<Vec<DiscoveredLanDevice>, String> {
     Ok(state.transport_mgr.get_discovered_lan().await)
 }
@@ -501,6 +510,7 @@ pub fn run() {
             get_transport_status,
             send_transport_message,
             send_pairing_reply,
+            set_video_stream_channel,
             list_discovered_lan,
             list_paired_devices,
             upsert_paired_device,

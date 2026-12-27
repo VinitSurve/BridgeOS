@@ -1,0 +1,339 @@
+export interface ParsedVideoPacket {
+  flags: number;
+  isCodecConfig: boolean;
+  isKeyFrame: boolean;
+  ptsUs: number;
+  width: number;
+  height: number;
+  payload: Uint8Array;
+}
+
+export interface H264DecoderMetrics {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateBps: number;
+  framesDecoded: number;
+  framesDropped: number;
+  decodeTimeMs: number;
+  codec: string;
+}
+
+const MAGIC_0 = 0x42; // 'B'
+const MAGIC_1 = 0x52; // 'R'
+const STREAM_VERSION = 0x01;
+const FLAG_CODEC_CONFIG = 0x01;
+const FLAG_KEY_FRAME = 0x02;
+const HEADER_BYTES = 16;
+
+export function parseH264Packet(packet: Uint8Array): ParsedVideoPacket | null {
+  if (packet.byteLength <= HEADER_BYTES) return null;
+  if (packet[0] !== MAGIC_0 || packet[1] !== MAGIC_1 || packet[2] !== STREAM_VERSION) {
+    return null;
+  }
+  const flags = packet[3] ?? 0;
+  const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+  const ptsHigh = view.getUint32(4, false);
+  const ptsLow = view.getUint32(8, false);
+  const ptsUs = ptsHigh * 4_294_967_296 + ptsLow;
+  const width = view.getUint16(12, false);
+  const height = view.getUint16(14, false);
+  return {
+    flags,
+    isCodecConfig: (flags & FLAG_CODEC_CONFIG) !== 0,
+    isKeyFrame: (flags & FLAG_KEY_FRAME) !== 0,
+    ptsUs,
+    width,
+    height,
+    payload: packet.subarray(HEADER_BYTES),
+  };
+}
+
+export function extractAnnexBNalUnits(annexB: Uint8Array): Uint8Array[] {
+  const nals: Uint8Array[] = [];
+  const len = annexB.byteLength;
+  let i = 0;
+
+  const findStartCode = (from: number): { index: number; scLen: number } | null => {
+    for (let p = from; p + 2 < len; p++) {
+      if (annexB[p] === 0 && annexB[p + 1] === 0) {
+        if (p + 3 < len && annexB[p + 2] === 0 && annexB[p + 3] === 1) {
+          return { index: p, scLen: 4 };
+        }
+        if (annexB[p + 2] === 1) {
+          return { index: p, scLen: 3 };
+        }
+      }
+    }
+    return null;
+  };
+
+  let cur = findStartCode(0);
+  if (!cur) {
+    return len > 0 ? [annexB] : [];
+  }
+  while (cur) {
+    const start = cur.index + cur.scLen;
+    const next = findStartCode(start);
+    const end = next ? next.index : len;
+    if (end > start) {
+      nals.push(annexB.subarray(start, end));
+    }
+    cur = next;
+    i = end;
+    void i;
+  }
+  return nals;
+}
+
+export function buildAvccDescription(
+  sps: Uint8Array,
+  pps: Uint8Array,
+): { codec: string; description: Uint8Array } {
+  const profile = (sps[1] ?? 0x42).toString(16).padStart(2, "0");
+  const compat = (sps[2] ?? 0x00).toString(16).padStart(2, "0");
+  const level = (sps[3] ?? 0x1f).toString(16).padStart(2, "0");
+  const codec = `avc1.${profile}${compat}${level}`;
+
+  const desc = new Uint8Array(11 + sps.byteLength + pps.byteLength);
+  let off = 0;
+  desc[off++] = 1; // configurationVersion
+  desc[off++] = sps[1] ?? 0x42; // AVCProfileIndication
+  desc[off++] = sps[2] ?? 0x00; // profile_compatibility
+  desc[off++] = sps[3] ?? 0x1f; // AVCLevelIndication
+  desc[off++] = 0xff; // 4-byte NALU lengthSizeMinusOne = 3
+  desc[off++] = 0xe1; // numOfSequenceParameterSets = 1
+  desc[off++] = (sps.byteLength >> 8) & 0xff;
+  desc[off++] = sps.byteLength & 0xff;
+  desc.set(sps, off);
+  off += sps.byteLength;
+  desc[off++] = 1; // numOfPictureParameterSets = 1
+  desc[off++] = (pps.byteLength >> 8) & 0xff;
+  desc[off++] = pps.byteLength & 0xff;
+  desc.set(pps, off);
+
+  return { codec, description: desc };
+}
+
+export function toAvccSample(nals: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const n of nals) total += 4 + n.byteLength;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  for (const n of nals) {
+    view.setUint32(off, n.byteLength, false);
+    off += 4;
+    out.set(n, off);
+    off += n.byteLength;
+  }
+  return out;
+}
+
+export class H264CanvasDecoder {
+  private canvas: HTMLCanvasElement | null = null;
+  private decoder: VideoDecoder | null = null;
+  private sps: Uint8Array | null = null;
+  private pps: Uint8Array | null = null;
+  private configuredCodec = "";
+  private configuredW = 0;
+  private configuredH = 0;
+  private waitingForKey = true;
+  private lastKeyframeReqAt = 0;
+
+  private framesDecoded = 0;
+  private framesDropped = 0;
+  private statFrames = 0;
+  private statBytes = 0;
+  private statWindowStart = performance.now();
+  private lastError = "";
+
+  private onMetrics: (m: H264DecoderMetrics) => void;
+  private onRequestKeyframe: () => void;
+
+  constructor(opts: {
+    onMetrics: (m: H264DecoderMetrics) => void;
+    onRequestKeyframe: () => void;
+  }) {
+    this.onMetrics = opts.onMetrics;
+    this.onRequestKeyframe = opts.onRequestKeyframe;
+  }
+
+  attachCanvas(canvas: HTMLCanvasElement | null): void {
+    this.canvas = canvas;
+  }
+
+  pushPacket(raw: Uint8Array): void {
+    if (typeof VideoDecoder === "undefined") return;
+    const pkt = parseH264Packet(raw);
+    if (!pkt) return;
+
+    const nals = extractAnnexBNalUnits(pkt.payload);
+    if (nals.length === 0) return;
+
+    let updatedConfig = false;
+    const sliceNals: Uint8Array[] = [];
+    let hasIdr = pkt.isKeyFrame;
+
+    for (const nal of nals) {
+      const nalType = (nal[0] ?? 0) & 0x1f;
+      if (nalType === 7) {
+        this.sps = nal.slice();
+        updatedConfig = true;
+      } else if (nalType === 8) {
+        this.pps = nal.slice();
+        updatedConfig = true;
+      } else {
+        if (nalType === 5) hasIdr = true;
+        sliceNals.push(nal);
+      }
+    }
+
+    if (updatedConfig || !this.decoder || this.decoder.state === "closed") {
+      if (this.sps && this.pps) {
+        if (
+          updatedConfig ||
+          !this.decoder ||
+          this.decoder.state === "closed" ||
+          this.configuredW !== pkt.width ||
+          this.configuredH !== pkt.height
+        ) {
+          this.configureDecoder(this.sps, this.pps, pkt.width, pkt.height);
+        }
+      }
+    }
+
+    if (sliceNals.length === 0) return;
+
+    if (!this.decoder || this.decoder.state !== "configured") {
+      this.maybeRequestKeyframe();
+      return;
+    }
+
+    if (this.waitingForKey) {
+      if (!hasIdr) {
+        this.maybeRequestKeyframe();
+        return;
+      }
+      this.waitingForKey = false;
+    }
+
+    // Backpressure: drop non-keyframes if decoder queue builds up
+    if (this.decoder.decodeQueueSize > 4 && !hasIdr) {
+      this.framesDropped++;
+      return;
+    }
+
+    try {
+      const sample = toAvccSample(sliceNals);
+      this.statBytes += sample.byteLength;
+      this.decoder.decode(
+        new EncodedVideoChunk({
+          type: hasIdr ? "key" : "delta",
+          timestamp: pkt.ptsUs,
+          data: sample,
+        }),
+      );
+    } catch {
+      this.waitingForKey = true;
+      this.maybeRequestKeyframe();
+    }
+  }
+
+  reset(): void {
+    try {
+      if (this.decoder && this.decoder.state !== "closed") {
+        this.decoder.close();
+      }
+    } catch {
+      // ignore
+    }
+    this.decoder = null;
+    this.sps = null;
+    this.pps = null;
+    this.configuredCodec = "";
+    this.configuredW = 0;
+    this.configuredH = 0;
+    this.waitingForKey = true;
+    this.framesDecoded = 0;
+    this.framesDropped = 0;
+  }
+
+  getLastError(): string {
+    return this.lastError;
+  }
+
+  private configureDecoder(sps: Uint8Array, pps: Uint8Array, width: number, height: number): void {
+    const { codec, description } = buildAvccDescription(sps, pps);
+    try {
+      if (!this.decoder || this.decoder.state === "closed") {
+        this.decoder = new VideoDecoder({
+          output: (frame: VideoFrame) => {
+            try {
+              const c = this.canvas;
+              if (c) {
+                if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) {
+                  c.width = frame.displayWidth;
+                  c.height = frame.displayHeight;
+                }
+                const ctx = c.getContext("2d");
+                if (ctx) {
+                  ctx.drawImage(frame, 0, 0, c.width, c.height);
+                }
+              }
+              this.framesDecoded++;
+              this.statFrames++;
+              const now = performance.now();
+              const elapsed = now - this.statWindowStart;
+              if (elapsed >= 500) {
+                const sec = elapsed / 1000;
+                this.onMetrics({
+                  width: frame.displayWidth,
+                  height: frame.displayHeight,
+                  fps: Math.round(this.statFrames / sec),
+                  bitrateBps: Math.round((this.statBytes * 8) / sec),
+                  framesDecoded: this.framesDecoded,
+                  framesDropped: this.framesDropped,
+                  decodeTimeMs: Math.round(elapsed / Math.max(1, this.statFrames)),
+                  codec: this.configuredCodec,
+                });
+                this.statFrames = 0;
+                this.statBytes = 0;
+                this.statWindowStart = now;
+              }
+            } finally {
+              frame.close();
+            }
+          },
+          error: (err: DOMException) => {
+            this.lastError = err.message;
+            this.waitingForKey = true;
+            this.maybeRequestKeyframe();
+          },
+        });
+      }
+      this.decoder.configure({
+        codec,
+        codedWidth: width,
+        codedHeight: height,
+        description,
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      this.configuredCodec = codec;
+      this.configuredW = width;
+      this.configuredH = height;
+      this.waitingForKey = true;
+    } catch (err) {
+      this.lastError = String(err);
+    }
+  }
+
+  private maybeRequestKeyframe(): void {
+    const now = Date.now();
+    if (now - this.lastKeyframeReqAt > 1500) {
+      this.lastKeyframeReqAt = now;
+      this.onRequestKeyframe();
+    }
+  }
+}

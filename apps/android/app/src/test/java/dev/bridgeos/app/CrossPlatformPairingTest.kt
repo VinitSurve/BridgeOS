@@ -2,6 +2,7 @@ package dev.bridgeos.app
 
 import dev.bridgeos.app.crypto.CryptoUtils
 import dev.bridgeos.app.crypto.ReplayGuard
+import dev.bridgeos.app.mirror.RemoteInputSanitizer
 import dev.bridgeos.app.protocol.ProtocolCodec
 import dev.bridgeos.app.protocol.QrOfferValidator
 import dev.bridgeos.app.protocol.QrValidationResult
@@ -273,5 +274,17 @@ class CrossPlatformPairingTest {
         )
         assertTrue("Replayed pair.confirm must fail", replay.isFailure)
         assertFalse(acceptEnv.isEmpty() && pub.isEmpty() && ts < 0)
+    }
+
+    @Test
+    fun remoteInputSanitizerClampsCoordsAndComputesGestureDuration() {
+        assertEquals(0.0f, RemoteInputSanitizer.clampNorm(-0.25))
+        assertEquals(1.0f, RemoteInputSanitizer.clampNorm(1.75))
+        assertEquals(0.5f, RemoteInputSanitizer.clampNorm(0.5))
+        assertEquals(-600.0f, RemoteInputSanitizer.clampScrollDelta(-1500.0))
+        assertEquals(600.0f, RemoteInputSanitizer.clampScrollDelta(1500.0))
+        assertEquals(45L, RemoteInputSanitizer.computeGestureDurationMs(100f, 100f, 101f, 101f, 10L))
+        assertEquals(250L, RemoteInputSanitizer.computeGestureDurationMs(100f, 100f, 400f, 400f, 250L))
+        assertEquals(900L, RemoteInputSanitizer.computeGestureDurationMs(100f, 100f, 400f, 400f, 5000L))
     }
 }

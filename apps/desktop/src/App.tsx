@@ -51,6 +51,7 @@ import {
   sanitizeRemotePath,
   sha256Hex,
 } from "./services/bridgeClient";
+import { H264CanvasDecoder, type H264DecoderMetrics } from "./services/h264Decoder";
 
 const SETTINGS_KEY = "bridgeos.desktop.settings.v1";
 
@@ -102,6 +103,12 @@ export function App() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [remoteDiagnostics, setRemoteDiagnostics] = useState<Partial<MirrorDiagnostics>>({});
   const [remoteControlActive, setRemoteControlActive] = useState(false);
+  const [mirrorStatusNote, setMirrorStatusNote] = useState<string>("");
+  const [mirrorAccessibilityEnabled, setMirrorAccessibilityEnabled] = useState<boolean>(false);
+  const [mirrorEncoderName, setMirrorEncoderName] = useState<string>("");
+  const [mirrorStreamMode, setMirrorStreamMode] = useState<string>("");
+  const [decodedMetrics, setDecodedMetrics] = useState<H264DecoderMetrics | null>(null);
+  const videoDecoderRef = useRef<H264CanvasDecoder | null>(null);
 
   const replayGuardRef = useRef(new ReplayGuard());
   const lastClipboardHashRef = useRef<string>("");
@@ -167,6 +174,11 @@ export function App() {
     },
     [activePeerId, transportMode],
   );
+
+  const sendMessageRef = useRef(sendMessage);
+  useEffect(() => {
+    sendMessageRef.current = sendMessage;
+  }, [sendMessage]);
 
   const refreshLocalState = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -372,12 +384,16 @@ export function App() {
         ]);
         break;
       }
-      case "device.telemetry":
+      case "device.telemetry": {
         setTelemetry({
           ...(payload as unknown as DeviceTelemetry),
           ...(rttMsRef.current !== undefined ? { rttMs: rttMsRef.current } : {}),
         });
+        if (typeof payload.accessibilityEnabled === "boolean") {
+          setMirrorAccessibilityEnabled(payload.accessibilityEnabled);
+        }
         break;
+      }
       case "session.pong":
         if (typeof payload.sentAt === "number") {
           rttMsRef.current = Math.max(1, Date.now() - payload.sentAt);
@@ -555,9 +571,37 @@ export function App() {
           payload.ok ? "SMS sent via Android." : `SMS failed: ${String(payload.error ?? "Permission denied")}`,
         );
         break;
-      case "mirror.status":
-        setRemoteControlActive(Boolean(payload.running));
+      case "mirror.status": {
+        const running = Boolean(payload.running);
+        setRemoteControlActive(running);
+        if (typeof payload.note === "string") setMirrorStatusNote(payload.note);
+        if (typeof payload.accessibilityEnabled === "boolean") {
+          setMirrorAccessibilityEnabled(payload.accessibilityEnabled);
+        }
+        if (typeof payload.encoderName === "string") setMirrorEncoderName(payload.encoderName);
+        if (typeof payload.streamMode === "string") setMirrorStreamMode(payload.streamMode);
+        if (
+          typeof payload.width === "number" ||
+          typeof payload.height === "number" ||
+          typeof payload.fps === "number" ||
+          typeof payload.bitrateBps === "number"
+        ) {
+          setRemoteDiagnostics((prev) => ({
+            ...prev,
+            running,
+            ...(typeof payload.width === "number" ? { width: payload.width } : {}),
+            ...(typeof payload.height === "number" ? { height: payload.height } : {}),
+            ...(typeof payload.fps === "number" ? { fps: payload.fps } : {}),
+            ...(typeof payload.bitrateBps === "number" ? { bitrateBps: payload.bitrateBps } : {}),
+            ...(typeof payload.encoderName === "string" ? { encoderName: payload.encoderName } : {}),
+            ...(rttMsRef.current !== undefined ? { latencyMs: rttMsRef.current } : {}),
+          }));
+        }
+        if (!running) {
+          videoDecoderRef.current?.reset();
+        }
         break;
+      }
       default:
         break;
     }
@@ -566,6 +610,33 @@ export function App() {
   useEffect(() => {
     refreshLocalState();
     if (!isTauriRuntime()) return;
+
+    if (!videoDecoderRef.current) {
+      videoDecoderRef.current = new H264CanvasDecoder({
+        onMetrics: (m) => {
+          setDecodedMetrics(m);
+          setRemoteControlActive(true);
+          setRemoteDiagnostics((prev) => ({
+            ...prev,
+            running: true,
+            width: m.width,
+            height: m.height,
+            fps: m.fps,
+            bitrateBps: m.bitrateBps,
+            framesDropped: m.framesDropped,
+            latencyMs: rttMsRef.current ?? m.decodeTimeMs,
+          }));
+        },
+        onRequestKeyframe: () => {
+          sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+        },
+      });
+    }
+    desktopApi
+      .subscribeVideoStream((pkt) => {
+        videoDecoderRef.current?.pushPacket(pkt);
+      })
+      .catch(() => {});
 
     let unlistenMsg: (() => void) | undefined;
     let unlistenTransport: (() => void) | undefined;
@@ -741,6 +812,9 @@ export function App() {
     rtcRef.current?.close();
     setRemoteStream(null);
     setRemoteControlActive(false);
+    setDecodedMetrics(null);
+    setMirrorStatusNote("");
+    videoDecoderRef.current?.reset();
     if (isTauriRuntime()) {
       await desktopApi.emergencyDisconnect();
     }
@@ -1139,10 +1213,23 @@ export function App() {
           {activeTab === "mirror" && (
             <MirrorPage
               connected={connected}
+              transportMode={transportMode}
               adbDevices={adbDevices}
               scrcpyStatus={scrcpyStatus}
               remoteStream={remoteStream}
               remoteDiagnostics={remoteDiagnostics}
+              decodedMetrics={decodedMetrics}
+              mirrorRunning={remoteControlActive}
+              mirrorStatusNote={mirrorStatusNote}
+              accessibilityEnabled={mirrorAccessibilityEnabled}
+              encoderName={mirrorEncoderName}
+              streamMode={mirrorStreamMode}
+              onAttachCanvas={(canvas) => {
+                videoDecoderRef.current?.attachCanvas(canvas);
+                if (canvas && remoteControlActive) {
+                  sendMessageRef.current("mirror.keyframe_req", {}).catch(() => {});
+                }
+              }}
               onStartScrcpy={async (opts) => {
                 const st = await desktopApi.startScrcpyMirror(opts);
                 setScrcpyStatus(st);
@@ -1151,8 +1238,19 @@ export function App() {
                 const st = await desktopApi.stopScrcpyMirror();
                 setScrcpyStatus(st);
               }}
-              onStartRemoteMirror={(opts) => sendMessage("mirror.start_req", opts)}
-              onStopRemoteMirror={() => sendMessage("mirror.stop_req", {})}
+              onStartRemoteMirror={async (opts) => {
+                videoDecoderRef.current?.reset();
+                setDecodedMetrics(null);
+                setMirrorStatusNote("Waiting for MediaProjection approval on Android phone...");
+                await sendMessage("mirror.start_req", opts);
+              }}
+              onStopRemoteMirror={async () => {
+                videoDecoderRef.current?.reset();
+                setRemoteControlActive(false);
+                setDecodedMetrics(null);
+                await sendMessage("mirror.stop_req", {});
+              }}
+              onRequestKeyframe={() => sendMessage("mirror.keyframe_req", {}).catch(() => {})}
               onSendRemoteInput={(event: RemoteInputEvent) =>
                 sendMessage("mirror.input_event", event as unknown as Record<string, unknown>)
               }
