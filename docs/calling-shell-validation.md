@@ -93,8 +93,15 @@ VOICE_CALL=OK(state=1)
     - Duration: ~`88.7 s` (`4,433 × 20 ms`), `rxDrop=67` (`1.51%` bounded 8-frame queue drop-oldest backpressure), **`rxSeqGaps=0`**, peak **`29,747`** (`~-0.8 dBFS`). Zero Mac mic audio sent (`txSent=0`), zero uplink writes, zero PCM stored.
     - Cleanup: Verified `ANDROID_NONE_RUNNING` and `MAC_NONE_RUNNING`.
     - Playback underrun counter is **not yet instrumented** on `AVAudioPlayerNode` (`NOT REPORTED`).
-  - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** Ready (`NOT RUN` — consent-gated, disabled by default).
-  - **Phase E (Simultaneous full-duplex + caller confirmation):** **`NOT RUN`** — do **not** describe as full-duplex until Phase E passes.
+  - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** **`EXECUTED — AWAITING CALLER AUDIBILITY CONFIRMATION` (`2026-12-28`)**
+    - Pre-flight: `124c3bf00603` connected, `mCallState=2` (active SIM call), interactive `YES` + `--confirm-uplink`.
+    - Mac client (`mac_brca_client --live-duplex --confirm-uplink --duration 10`):
+      - `[LIVE-DUPLEX] AUTH_OK pingRttMs=362 micTx=true speakerRx=true`
+      - `[LIVE-DUPLEX] DONE txSent=499 txDrop=0 txErrs=0 rxFrames=515 rxNonZero=284 rxDrop=2 rxSeqGaps=0 rxMaxPeak=30553`
+    - Stopped cleanly right after 10 s; verified `ANDROID_NONE_RUNNING` and `MAC_NONE_RUNNING`.
+    - **NOT yet claimed as caller-audible uplink success** until the external caller explicitly confirms hearing the spoken phrase from the MacBook microphone.
+    - *(Note: `sleep 300` subshell inside `run-brca-test.sh` kept the host background task open until cancelled, and temp helper log was removed on EXIT trap before final `[BRCA:CALL] DONE` lines were printed to stdout.)*
+  - **Phase E (Simultaneous full-duplex + caller confirmation):** **`PENDING CALLER CONFIRMATION`** — do **not** describe as full-duplex until the external caller confirms hearing the Mac microphone.
 - **Live SIM Uplink & Full-Duplex:** Still **`NOT RUN`** — requires explicit user confirmation during a real consenting call.
 
 ### Passive Live Call Probe Timeout Log (`task-3515`)
