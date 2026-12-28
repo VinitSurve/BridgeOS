@@ -80,6 +80,13 @@ VOICE_CALL=OK(state=1)
 - **Independent Mac Mic/Speaker Self-Test (`--self-test`):** `PASSED` — `inFmt=48000.0Hz/1ch mic16kFrames=31834 maxPeak=115 speakerPath=OK`.
 - **USB Synthetic Framed Transport Test (`--synthetic-test 28199`, no cellular call):** `PASSED` — `AUTH_OK`, `sent=100 echoed=100 seqOrDataMismatch=0 pingRttMs=8 maxFrameRttMs=20`.
 - **Consent Gate (`--live-duplex` without `--confirm-uplink`):** `REFUSED` cleanly with exit code `4` (zero audio transmitted).
+- **BRCA v1.1 Real-Time `AVAudioEngine` Phases A–E (2026-12-28):**
+  - **Root cause fixed during Phase A:** `AVAudioEngine.installTap` coalesced `~100 ms` (`5 × 20 ms`) bursts on macOS, causing `txDrop=28` / `seqGaps=28` with a 4-frame queue; raised bounded drop-oldest queue to `8` frames (`160 ms`) and set `bufferSize: 960`.
+  - **Phase A (`--phase-a`, Mac mic → BRCA → Android helper, NO cellular uplink written):** **`PASSED`** — `AUTH_OK pingRttMs=5`, `txSent=144`, **`txDrop=0`**, `txErrs=0` (cellular uplink untouched).
+  - **Phase B (`--phase-b`, Android synthetic 440 Hz DL → BRCA → Mac speakers, NO cellular call):** **`PASSED`** — `AUTH_OK pingRttMs=0`, `rxFrames=99`, `rxNonZero=99`, **`rxDrop=0`**, **`rxSeqGaps=0`**, `rxMaxPeak=4000` (helper `dlSent=100`).
+  - **Phase C (`--phase-c`, real SIM passive DL → BRCA → Mac speakers):** Ready (`NOT RUN` — awaiting active call).
+  - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** Ready (`NOT RUN` — consent-gated, disabled by default).
+  - **Phase E (Simultaneous full-duplex + caller confirmation):** **`NOT RUN`** — do **not** describe as full-duplex until Phase E passes.
 - **Live SIM Uplink & Full-Duplex:** Still **`NOT RUN`** — requires explicit user confirmation during a real consenting call.
 
 ### Passive Live Call Probe Timeout Log (`task-3515`)

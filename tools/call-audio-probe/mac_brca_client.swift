@@ -3,11 +3,9 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// BridgeOS macOS BRCA v1 authenticated framed client.
-// Modes (zero audio persisted to disk):
-//   --self-test      : Independent Mac mic capture + speaker playback test (no phone).
-//   --synthetic-test : Framed BRCA v1 USB loopback test over authenticated adb-forward TCP (no call).
-//   --live-duplex    : Real-SIM duplex over authenticated USB TCP (requires --confirm-uplink).
+// BridgeOS macOS BRCA v1.1 real-time authenticated cellular-audio client.
+// Security: zero PCM persistence, no token in args/logs, bounded drop-oldest queues,
+// uplink strictly disabled unless --live-duplex --confirm-uplink is explicitly passed.
 
 private let MAGIC: [UInt8] = [0x42, 0x52, 0x43, 0x41] // "BRCA"
 private let VERSION: UInt8 = 1
@@ -18,13 +16,40 @@ private let TYPE_AUTH_RESPONSE: UInt8 = 4
 private let TYPE_AUTH_OK: UInt8 = 5
 private let TYPE_PING: UInt8 = 6
 private let TYPE_CLOSE: UInt8 = 8
-private let MAX_PAYLOAD = 640 // 20 ms @ 16 kHz mono s16le
+private let RATE: Double = 16000.0
+private let CHUNK_BYTES = 640 // 20 ms @ 16 kHz mono s16le
+private let MAX_QUEUE_FRAMES = 8 // 160 ms bounded queue (handles 100ms coalesced CoreAudio taps cleanly)
 
 private struct Frame {
     let type: UInt8
     let seq: UInt32
     let tsMs: UInt64
     let payload: Data
+}
+
+private final class BoundedFrameQueue {
+    private let lock = NSLock()
+    private var items: [Frame] = []
+    private let capacity: Int
+    private(set) var dropped: UInt64 = 0
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    func push(_ f: Frame) {
+        lock.lock()
+        if items.count >= capacity {
+            items.removeFirst()
+            dropped += 1
+        }
+        items.append(f)
+        lock.unlock()
+    }
+
+    func pop() -> Frame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return items.isEmpty ? nil : items.removeFirst()
+    }
 }
 
 private func nowMs() -> UInt64 {
@@ -36,8 +61,7 @@ private func computeHmac(token: String, nonce: Data, role: String) -> Data {
     var msg = Data("BRCA-v1:".utf8)
     msg.append(nonce)
     msg.append(Data(role.utf8))
-    let mac = HMAC<SHA256>.authenticationCode(for: msg, using: key)
-    return Data(mac)
+    return Data(HMAC<SHA256>.authenticationCode(for: msg, using: key))
 }
 
 private func connectTCP(host: String, port: UInt16) -> Int32 {
@@ -78,7 +102,7 @@ private func readFrame(fd: Int32) -> Frame? {
     guard b[0] == MAGIC[0], b[1] == MAGIC[1], b[2] == MAGIC[2], b[3] == MAGIC[3], b[4] == VERSION else { return nil }
     let type = b[5]
     let len = Int((UInt16(b[6]) << 8) | UInt16(b[7]))
-    guard len <= MAX_PAYLOAD else { return nil }
+    guard len <= CHUNK_BYTES else { return nil }
     let seq = (UInt32(b[8]) << 24) | (UInt32(b[9]) << 16) | (UInt32(b[10]) << 8) | UInt32(b[11])
     var ts: UInt64 = 0
     for i in 12..<20 { ts = (ts << 8) | UInt64(b[i]) }
@@ -87,8 +111,9 @@ private func readFrame(fd: Int32) -> Frame? {
     return Frame(type: type, seq: seq, tsMs: ts, payload: payload)
 }
 
+private let writeLock = NSLock()
 private func writeFrame(fd: Int32, type: UInt8, seq: UInt32, tsMs: UInt64, payload: Data = Data()) -> Bool {
-    guard payload.count <= MAX_PAYLOAD else { return false }
+    guard payload.count <= CHUNK_BYTES else { return false }
     var out = [UInt8](repeating: 0, count: 20 + payload.count)
     out[0] = MAGIC[0]; out[1] = MAGIC[1]; out[2] = MAGIC[2]; out[3] = MAGIC[3]
     out[4] = VERSION
@@ -108,6 +133,8 @@ private func writeFrame(fd: Int32, type: UInt8, seq: UInt32, tsMs: UInt64, paylo
     if !payload.isEmpty {
         out.replaceSubrange(20..<(20 + payload.count), with: payload)
     }
+    writeLock.lock()
+    defer { writeLock.unlock() }
     return out.withUnsafeBytes { raw -> Bool in
         guard let base = raw.baseAddress else { return false }
         var offset = 0
@@ -120,17 +147,27 @@ private func writeFrame(fd: Int32, type: UInt8, seq: UInt32, tsMs: UInt64, paylo
     }
 }
 
-private func runMacSelfTest() {
-    let targetRate: Double = 16000.0
-    let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: targetRate, channels: 1, interleaved: true)!
-    let playFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false)!
+private func authenticate(fd: Int32, token: String) -> UInt64? {
+    guard let chal = readFrame(fd: fd), chal.type == TYPE_AUTH_CHALLENGE else { return nil }
+    let respMac = computeHmac(token: token, nonce: chal.payload, role: "mac-client")
+    guard writeFrame(fd: fd, type: TYPE_AUTH_RESPONSE, seq: 0, tsMs: nowMs(), payload: respMac),
+          let ok = readFrame(fd: fd), ok.type == TYPE_AUTH_OK else { return nil }
+    let pTs = nowMs()
+    _ = writeFrame(fd: fd, type: TYPE_PING, seq: 0, tsMs: pTs)
+    if let pong = readFrame(fd: fd), pong.type == TYPE_PING {
+        return nowMs() >= pong.tsMs ? (nowMs() - pong.tsMs) : 0
+    }
+    return 0
+}
 
+private func runMacSelfTest() {
+    let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: RATE, channels: 1, interleaved: true)!
+    let playFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: RATE, channels: 1, interleaved: false)!
     let engine = AVAudioEngine()
     let input = engine.inputNode
     let inFmt = input.outputFormat(forBus: 0)
     guard let converter = AVAudioConverter(from: inFmt, to: targetFmt) else {
-        print("[MAC-SELF] ERROR: AVAudioConverter init failed")
-        exit(1)
+        print("[MAC-SELF] ERROR: AVAudioConverter init failed"); exit(1)
     }
     let player = AVAudioPlayerNode()
     engine.attach(player)
@@ -139,7 +176,7 @@ private func runMacSelfTest() {
     var micFrames = 0
     var maxPeak: Int16 = 0
     input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { buf, _ in
-        let cap = AVAudioFrameCount(Double(buf.frameLength) * targetRate / inFmt.sampleRate) + 32
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * RATE / inFmt.sampleRate) + 32
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
         var done = false
         var err: NSError?
@@ -154,11 +191,9 @@ private func runMacSelfTest() {
             if a > maxPeak { maxPeak = a }
         }
     }
-
     do {
         try engine.start()
         player.play()
-        // Schedule 200 ms of exact silence on output to confirm speaker path without acoustic feedback
         if let sil = AVAudioPCMBuffer(pcmFormat: playFmt, frameCapacity: 3200) {
             sil.frameLength = 3200
             player.scheduleBuffer(sil, completionHandler: nil)
@@ -169,59 +204,32 @@ private func runMacSelfTest() {
         engine.stop()
         print("[MAC-SELF] PASSED inFmt=\(inFmt.sampleRate)Hz/\(inFmt.channelCount)ch mic16kFrames=\(micFrames) maxPeak=\(maxPeak) speakerPath=OK")
     } catch {
-        print("[MAC-SELF] ERROR: \(error.localizedDescription)")
-        exit(2)
+        print("[MAC-SELF] ERROR: \(error.localizedDescription)"); exit(2)
     }
 }
 
 private func runSyntheticTest(port: UInt16, token: String) {
     let fd = connectTCP(host: "127.0.0.1", port: port)
-    guard fd >= 0 else {
-        print("[MAC-SYNTH] ERROR: TCP connect failed on 127.0.0.1:\(port)")
-        exit(1)
-    }
+    guard fd >= 0 else { print("[MAC-SYNTH] ERROR: connect failed"); exit(1) }
     defer { close(fd) }
-
-    guard let chal = readFrame(fd: fd), chal.type == TYPE_AUTH_CHALLENGE else {
-        print("[MAC-SYNTH] ERROR: missing AUTH_CHALLENGE")
-        exit(2)
-    }
-    let respMac = computeHmac(token: token, nonce: chal.payload, role: "mac-client")
-    guard writeFrame(fd: fd, type: TYPE_AUTH_RESPONSE, seq: 0, tsMs: nowMs(), payload: respMac),
-          let ok = readFrame(fd: fd), ok.type == TYPE_AUTH_OK else {
-        print("[MAC-SYNTH] ERROR: HMAC auth rejected")
-        exit(3)
-    }
+    guard let rttMs = authenticate(fd: fd, token: token) else { print("[MAC-SYNTH] ERROR: auth failed"); exit(3) }
     print("[MAC-SYNTH] AUTH_OK")
-
-    // Measure RTT ping
-    let pingSent = nowMs()
-    _ = writeFrame(fd: fd, type: TYPE_PING, seq: 0, tsMs: pingSent)
-    var rttMs: UInt64 = 0
-    if let pong = readFrame(fd: fd), pong.type == TYPE_PING {
-        rttMs = nowMs() >= pong.tsMs ? (nowMs() - pong.tsMs) : 0
-    }
-
-    // Send 100 synthetic 20ms frames (2s of 440Hz s16le PCM — NO cellular call)
     let count: UInt32 = 100
-    var rxCount = 0
-    var seqGaps = 0
-    var maxRtt: UInt64 = rttMs
+    var rxCount = 0, seqGaps = 0, maxRtt = rttMs
     for seq in 0..<count {
         var pcm = [Int16](repeating: 0, count: 320)
         for i in 0..<320 {
-            let t = Double(Int(seq) * 320 + i) / 16000.0
+            let t = Double(Int(seq) * 320 + i) / RATE
             pcm[i] = Int16(sin(2.0 * Double.pi * 440.0 * t) * 4000.0)
         }
         let data = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
         let sendTs = nowMs()
         guard writeFrame(fd: fd, type: TYPE_AUDIO_UL, seq: seq, tsMs: sendTs, payload: data),
               let echo = readFrame(fd: fd), echo.type == TYPE_AUDIO_DL else {
-            print("[MAC-SYNTH] ERROR: transport broke at seq=\(seq)")
-            exit(4)
+            print("[MAC-SYNTH] ERROR: broke at seq=\(seq)"); exit(4)
         }
-        let round = nowMs() >= sendTs ? (nowMs() - sendTs) : 0
-        if round > maxRtt { maxRtt = round }
+        let r = nowMs() >= sendTs ? (nowMs() - sendTs) : 0
+        if r > maxRtt { maxRtt = r }
         if echo.seq != seq || echo.payload != data { seqGaps += 1 }
         rxCount += 1
         usleep(5_000)
@@ -231,17 +239,158 @@ private func runSyntheticTest(port: UInt16, token: String) {
     print("[MAC-SYNTH] PASSED sent=\(count) echoed=\(rxCount) seqOrDataMismatch=\(seqGaps) pingRttMs=\(rttMs) maxFrameRttMs=\(maxRtt)")
 }
 
+private func runAudioPipeline(port: UInt16, token: String, enableMicTx: Bool, enableSpeakerRx: Bool, durationSec: Double, label: String) {
+    let fd = connectTCP(host: "127.0.0.1", port: port)
+    guard fd >= 0 else { print("[\(label)] ERROR: connect failed"); exit(1) }
+    defer { close(fd) }
+    guard let rttMs = authenticate(fd: fd, token: token) else { print("[\(label)] ERROR: auth failed"); exit(3) }
+    print("[\(label)] AUTH_OK pingRttMs=\(rttMs) micTx=\(enableMicTx) speakerRx=\(enableSpeakerRx)")
+
+    let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: RATE, channels: 1, interleaved: true)!
+    let playFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: RATE, channels: 1, interleaved: false)!
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: playFmt)
+
+    let txQueue = BoundedFrameQueue(capacity: MAX_QUEUE_FRAMES)
+    let rxQueue = BoundedFrameQueue(capacity: MAX_QUEUE_FRAMES)
+    let runningLock = NSLock()
+    var running = true
+    func isRunning() -> Bool { runningLock.lock(); defer { runningLock.unlock() }; return running }
+    func stopRunning() { runningLock.lock(); running = false; runningLock.unlock() }
+
+    var txSeq: UInt32 = 0
+    var txSent: UInt64 = 0
+    var txErrs: UInt64 = 0
+    var rxFrames: UInt64 = 0
+    var rxNonZero: UInt64 = 0
+    var rxSeqGaps: UInt64 = 0
+    var rxMaxPeak: Int16 = 0
+    var expectedRxSeq: UInt32?
+
+    if enableMicTx {
+        let input = engine.inputNode
+        let inFmt = input.outputFormat(forBus: 0)
+        guard let converter = AVAudioConverter(from: inFmt, to: targetFmt) else {
+            print("[\(label)] ERROR: converter init failed"); exit(1)
+        }
+        var slicer = Data()
+        input.installTap(onBus: 0, bufferSize: 960, format: inFmt) { buf, _ in
+            guard isRunning() else { return }
+            let cap = AVAudioFrameCount(Double(buf.frameLength) * RATE / inFmt.sampleRate) + 32
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: cap) else { return }
+            var done = false
+            var err: NSError?
+            converter.convert(to: outBuf, error: &err) { _, st in
+                if done { st.pointee = .noDataNow; return nil }
+                done = true; st.pointee = .haveData; return buf
+            }
+            guard err == nil, outBuf.frameLength > 0, let p = outBuf.int16ChannelData?[0] else { return }
+            slicer.append(UnsafeBufferPointer(start: p, count: Int(outBuf.frameLength)))
+            while slicer.count >= CHUNK_BYTES {
+                let chunk = Data(slicer.prefix(CHUNK_BYTES))
+                slicer.removeFirst(CHUNK_BYTES)
+                txQueue.push(Frame(type: TYPE_AUDIO_UL, seq: txSeq, tsMs: nowMs(), payload: chunk))
+                txSeq &+= 1
+            }
+        }
+    }
+
+    let group = DispatchGroup()
+    if enableMicTx {
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { group.leave() }
+            while isRunning() {
+                guard let f = txQueue.pop() else { usleep(2_000); continue }
+                if writeFrame(fd: fd, type: f.type, seq: f.seq, tsMs: f.tsMs, payload: f.payload) {
+                    txSent += 1
+                } else {
+                    txErrs += 1
+                    stopRunning()
+                    break
+                }
+            }
+        }
+    }
+
+    if enableSpeakerRx {
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { group.leave() }
+            while isRunning() {
+                guard let f = readFrame(fd: fd) else { stopRunning(); break }
+                if f.type == TYPE_CLOSE { stopRunning(); break }
+                if f.type == TYPE_AUDIO_DL {
+                    if let exp = expectedRxSeq, f.seq != exp { rxSeqGaps += 1 }
+                    expectedRxSeq = f.seq &+ 1
+                    rxFrames += 1
+                    var peak: Int16 = 0
+                    f.payload.withUnsafeBytes { raw in
+                        let s = raw.bindMemory(to: Int16.self)
+                        for i in 0..<s.count {
+                            let a = s[i] == Int16.min ? Int16.max : abs(s[i])
+                            if a > peak { peak = a }
+                        }
+                    }
+                    if peak > rxMaxPeak { rxMaxPeak = peak }
+                    if peak > 5 { rxNonZero += 1 }
+                    rxQueue.push(f)
+                }
+            }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { group.leave() }
+            while isRunning() {
+                guard let f = rxQueue.pop() else { usleep(2_000); continue }
+                let frames = AVAudioFrameCount(f.payload.count / 2)
+                guard frames > 0, let pBuf = AVAudioPCMBuffer(pcmFormat: playFmt, frameCapacity: frames),
+                      let dst = pBuf.floatChannelData?[0] else { continue }
+                pBuf.frameLength = frames
+                f.payload.withUnsafeBytes { raw in
+                    let s = raw.bindMemory(to: Int16.self)
+                    for i in 0..<Int(frames) { dst[i] = Float(s[i]) / 32768.0 }
+                }
+                player.scheduleBuffer(pBuf, completionHandler: nil)
+            }
+        }
+    }
+
+    do {
+        try engine.start()
+        if enableSpeakerRx { player.play() }
+        let start = Date()
+        while isRunning() && (durationSec <= 0 || Date().timeIntervalSince(start) < durationSec) {
+            usleep(50_000)
+        }
+    } catch {
+        print("[\(label)] ERROR: engine start failed: \(error.localizedDescription)")
+    }
+
+    stopRunning()
+    _ = writeFrame(fd: fd, type: TYPE_CLOSE, seq: txSeq, tsMs: nowMs())
+    if enableMicTx { engine.inputNode.removeTap(onBus: 0) }
+    player.stop()
+    engine.stop()
+    _ = group.wait(timeout: .now() + 2.0)
+    print("[\(label)] DONE txSent=\(txSent) txDrop=\(txQueue.dropped) txErrs=\(txErrs) rxFrames=\(rxFrames) rxNonZero=\(rxNonZero) rxDrop=\(rxQueue.dropped) rxSeqGaps=\(rxSeqGaps) rxMaxPeak=\(rxMaxPeak)")
+}
+
 private var mode = "--self-test"
 private var port: UInt16 = 28199
 private var confirmUplink = false
+private var durationSec: Double = 3.0
 var i = 1
 while i < CommandLine.arguments.count {
     let a = CommandLine.arguments[i]
-    if a == "--self-test" || a == "--synthetic-test" || a == "--live-duplex" {
+    if ["--self-test", "--synthetic-test", "--phase-a", "--phase-b", "--phase-c", "--live-duplex"].contains(a) {
         mode = a
     } else if a == "--port", i + 1 < CommandLine.arguments.count {
-        port = UInt16(CommandLine.arguments[i + 1]) ?? 28199
-        i += 1
+        port = UInt16(CommandLine.arguments[i + 1]) ?? 28199; i += 1
+    } else if a == "--duration", i + 1 < CommandLine.arguments.count {
+        durationSec = Double(CommandLine.arguments[i + 1]) ?? 3.0; i += 1
     } else if a == "--confirm-uplink" {
         confirmUplink = true
     }
@@ -250,17 +399,21 @@ while i < CommandLine.arguments.count {
 
 if mode == "--self-test" {
     runMacSelfTest()
-} else if mode == "--synthetic-test" {
+} else if mode == "--live-duplex" && !confirmUplink {
+    print("[MAC-LIVE] REFUSED: --live-duplex requires explicit --confirm-uplink."); exit(4)
+} else {
     guard let token = readLine(strippingNewline: true), token.count >= 32 else {
-        print("[MAC-SYNTH] ERROR: pass ephemeral session token via stdin")
-        exit(5)
+        print("[MAC] ERROR: pass ephemeral session token via stdin"); exit(5)
     }
-    runSyntheticTest(port: port, token: token)
-} else if mode == "--live-duplex" {
-    guard confirmUplink else {
-        print("[MAC-LIVE] REFUSED: --live-duplex requires explicit --confirm-uplink.")
-        exit(4)
+    if mode == "--synthetic-test" {
+        runSyntheticTest(port: port, token: token)
+    } else if mode == "--phase-a" {
+        runAudioPipeline(port: port, token: token, enableMicTx: true, enableSpeakerRx: false, durationSec: durationSec, label: "PHASE-A")
+    } else if mode == "--phase-b" {
+        runAudioPipeline(port: port, token: token, enableMicTx: false, enableSpeakerRx: true, durationSec: 4.0, label: "PHASE-B")
+    } else if mode == "--phase-c" {
+        runAudioPipeline(port: port, token: token, enableMicTx: false, enableSpeakerRx: true, durationSec: durationSec, label: "PHASE-C")
+    } else if mode == "--live-duplex" {
+        runAudioPipeline(port: port, token: token, enableMicTx: true, enableSpeakerRx: true, durationSec: durationSec, label: "LIVE-DUPLEX")
     }
-    print("[MAC-LIVE] Ready for authorized live-duplex test after user confirms active consenting call.")
-    exit(0)
 }

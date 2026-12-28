@@ -212,6 +212,10 @@ public final class BridgeCallAudioHelper {
 
                     if ("synthetic-test".equals(mode)) {
                         runSyntheticLoopback(in, out);
+                    } else if ("phase-a".equals(mode)) {
+                        runPhaseA(in, out);
+                    } else if ("phase-b".equals(mode)) {
+                        runPhaseB(in, out);
                     } else {
                         runCallMode(am, in, out, "live-duplex".equals(mode));
                     }
@@ -257,6 +261,67 @@ public final class BridgeCallAudioHelper {
         }
         System.err.printf("[BRCA:SYNTH] DONE ulFrames=%d dlFrames=%d seqGaps=%d maxTransitMs=%d%n",
             ulFrames, dlFrames, seqGaps, maxTransitMs);
+    }
+
+    // Phase A: Mac mic -> BRCA -> Android helper (NO cellular uplink opened or written)
+    private static void runPhaseA(DataInputStream in, DataOutputStream out) throws IOException {
+        long ulFrames = 0, seqGaps = 0, nonZero = 0;
+        int expectedSeq = -1;
+        int maxPeak = 0;
+        long maxTransitMs = 0;
+        while (true) {
+            Frame f;
+            try {
+                f = readFrame(in);
+            } catch (EOFException e) {
+                break;
+            }
+            long now = System.currentTimeMillis();
+            if (f.type == TYPE_CLOSE) {
+                writeFrame(out, TYPE_CLOSE, (int) ulFrames, now, null, 0);
+                break;
+            }
+            if (f.type == TYPE_PING) {
+                writeFrame(out, TYPE_PING, f.seq, f.tsMs, null, 0);
+                continue;
+            }
+            if (f.type == TYPE_AUDIO_UL) {
+                if (expectedSeq >= 0 && f.seq != expectedSeq) seqGaps++;
+                expectedSeq = f.seq + 1;
+                ulFrames++;
+                long transit = Math.max(0, now - f.tsMs);
+                if (transit > maxTransitMs) maxTransitMs = transit;
+                int p = 0;
+                for (int i = 0; i + 1 < f.payload.length; i += 2) {
+                    short s = (short) ((f.payload[i] & 0xff) | (f.payload[i + 1] << 8));
+                    int a = Math.abs((int) s);
+                    if (a > p) p = a;
+                }
+                if (p > maxPeak) maxPeak = p;
+                if (p > 5) nonZero++;
+            }
+        }
+        System.err.printf("[BRCA:PHASE-A] DONE ulFrames=%d nonZero=%d maxPeak=%d seqGaps=%d maxTransitMs=%d (cellular uplink untouched)%n",
+            ulFrames, nonZero, maxPeak, seqGaps, maxTransitMs);
+    }
+
+    // Phase B: Android synthetic 440Hz downlink -> BRCA -> Mac speakers (NO cellular call)
+    private static void runPhaseB(DataInputStream in, DataOutputStream out) throws IOException {
+        int totalFrames = 100; // 2.0 s @ 20 ms/frame
+        byte[] buf = new byte[CHUNK_BYTES];
+        int sampleIdx = 0;
+        for (int seq = 0; seq < totalFrames; seq++) {
+            for (int i = 0; i < CHUNK_BYTES / 2; i++) {
+                short s = (short) (Math.sin(2.0 * Math.PI * 440.0 * sampleIdx / RATE) * 4000.0);
+                buf[i * 2] = (byte) (s & 0xff);
+                buf[i * 2 + 1] = (byte) ((s >> 8) & 0xff);
+                sampleIdx++;
+            }
+            writeFrame(out, TYPE_AUDIO_DL, seq, System.currentTimeMillis(), buf, CHUNK_BYTES);
+            try { Thread.sleep(20); } catch (InterruptedException ignored) { break; }
+        }
+        writeFrame(out, TYPE_CLOSE, totalFrames, System.currentTimeMillis(), null, 0);
+        System.err.printf("[BRCA:PHASE-B] DONE dlSent=%d%n", totalFrames);
     }
 
     private static void runCallMode(AudioManager am, DataInputStream in, DataOutputStream out, boolean allowUplink) {
