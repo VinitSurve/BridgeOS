@@ -237,6 +237,7 @@ async fn handle_http_conn(
 
     if let Some(end) = req_end {
         let len = (end - start + 1) as usize;
+        eprintln!("[MEDIA_PROXY] range sid={} path={} bytes={}-{} ({})", sid, sess.path, start, end, len);
         match fetch_chunk(&app, &state, sid, &sess.path, start, len).await {
             Ok(reply) if reply.ok => {
                 let actual_total = if reply.total_bytes > 0 { reply.total_bytes } else { total };
@@ -247,6 +248,7 @@ async fn handle_http_conn(
                 } else {
                     &reply.mime_type
                 };
+                eprintln!("[MEDIA_PROXY] reply 206 sid={} bytes={}-{}/{} mime={}", sid, start, actual_end, actual_total, mime);
                 let hdr = format!(
                     "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                     start, actual_end, actual_total, actual_len, mime

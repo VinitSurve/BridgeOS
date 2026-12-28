@@ -121,6 +121,17 @@ export function QuickLookModal({
   }, [entry.path, streamUrl]);
 
   useEffect(() => {
+    if (preview?.kind !== "video" || !streamUrl || hasFirstFrame || videoError) return;
+    const timer = window.setTimeout(() => {
+      if (!hasFirstFrame) {
+        setBuffering(false);
+        setVideoError("No video frames arrived within 10 seconds. Check Wi-Fi/USB connection or codec support.");
+      }
+    }, 10_000);
+    return () => window.clearTimeout(timer);
+  }, [hasFirstFrame, preview?.kind, streamUrl, videoError]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (document.fullscreenElement) {

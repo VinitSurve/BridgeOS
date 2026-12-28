@@ -6,5 +6,10 @@
   <string>BridgeOS uses your Mac microphone for optional peer-to-peer WebRTC VoIP audio with your paired Android device.</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>BridgeOS uses Bluetooth to inspect paired Android devices and test Hands-Free Profile (HFP) cellular call routing.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>

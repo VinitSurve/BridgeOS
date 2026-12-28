@@ -422,6 +422,7 @@ export function FilesPage({
                     onClick={() => {
                       setSelectedId(entry.id);
                       if (entry.isDirectory) onNavigate(entry.path);
+                      else onPreview?.(entry);
                     }}
                     onDoubleClick={() => (entry.isDirectory ? onNavigate(entry.path) : onPreview?.(entry))}
                     onContextMenu={(e) => {
@@ -444,7 +445,11 @@ export function FilesPage({
                         minWidth: 0,
                         fontFamily: "inherit",
                       }}
-                      onClick={() => entry.isDirectory && onNavigate(entry.path)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (entry.isDirectory) onNavigate(entry.path);
+                        else onPreview?.(entry);
+                      }}
                     >
                       {entry.isDirectory ? (
                         <Folder size={20} color="var(--apple-blue)" fill="var(--apple-blue-tint)" style={{ flexShrink: 0 }} />
@@ -475,7 +480,7 @@ export function FilesPage({
                       {entry.isDirectory ? "—" : formatFileSize(entry.sizeBytes)}
                     </span>
 
-                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }} onClick={(e) => e.stopPropagation()}>
                       {!entry.isDirectory && (
                         <button type="button" className="btn" onClick={() => onDownload(entry)}>
                           <Download size={14} /> Download
@@ -523,8 +528,9 @@ export function FilesPage({
                   onClick={() => {
                     setSelectedId(entry.id);
                     if (entry.isDirectory) onNavigate(entry.path);
+                    else onPreview?.(entry);
                   }}
-                  onDoubleClick={() => (!entry.isDirectory ? onPreview?.(entry) : undefined)}
+                  onDoubleClick={undefined}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setSelectedId(entry.id);
@@ -1020,7 +1026,11 @@ export function GalleryPage({
                 }}
                 onClick={() => {
                   setSelected(item);
-                  onRequestPreview(item);
+                  if (item.mediaType === "video" && onOpenStreamPlayer) {
+                    onOpenStreamPlayer(item);
+                  } else {
+                    onRequestPreview(item);
+                  }
                 }}
                 title={`${item.name} (${item.albumName})`}
               >
