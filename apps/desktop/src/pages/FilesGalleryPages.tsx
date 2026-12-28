@@ -340,7 +340,7 @@ export function FilesPage({
                       background: isSelected ? "var(--apple-blue-tint)" : undefined,
                     }}
                     onClick={() => setSelectedId(entry.id)}
-                    onDoubleClick={() => entry.isDirectory && onNavigate(entry.path)}
+                    onDoubleClick={() => (entry.isDirectory ? onNavigate(entry.path) : onPreview?.(entry))}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setSelectedId(entry.id);
@@ -424,20 +424,21 @@ export function FilesPage({
             style={{
               padding: 18,
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(146px, 1fr))",
-              gap: 12,
+              gridTemplateColumns: "repeat(auto-fill, minmax(156px, 1fr))",
+              gap: 14,
             }}
           >
             {filtered.map((entry) => {
               const isSelected = selectedId === entry.id;
+              const thumb = thumbnails[entry.path];
+              const ext = (entry.name.split(".").pop() || "").toLowerCase();
+              const isVideo = ["mp4", "mov", "mkv", "webm", "3gp", "m4v"].includes(ext);
               return (
                 <button
                   key={entry.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedId(entry.id);
-                    if (entry.isDirectory) onNavigate(entry.path);
-                  }}
+                  onClick={() => setSelectedId(entry.id)}
+                  onDoubleClick={() => (entry.isDirectory ? onNavigate(entry.path) : onPreview?.(entry))}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setSelectedId(entry.id);
@@ -448,7 +449,7 @@ export function FilesPage({
                     flexDirection: "column",
                     alignItems: "center",
                     gap: 8,
-                    padding: "14px 10px",
+                    padding: "12px 10px",
                     borderRadius: 12,
                     border: "none",
                     background: isSelected ? "var(--apple-blue-tint)" : "transparent",
@@ -457,23 +458,86 @@ export function FilesPage({
                     fontFamily: "inherit",
                   }}
                 >
-                  {entry.isDirectory ? (
-                    <Folder size={46} color="var(--apple-blue)" fill="var(--apple-blue-tint)" />
-                  ) : (
-                    <FileIcon size={44} color="var(--apple-label-2)" />
-                  )}
+                  <div
+                    style={{
+                      width: "100%",
+                      height: 100,
+                      borderRadius: 10,
+                      background: entry.isDirectory ? "transparent" : "var(--bg-elevated)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      overflow: "hidden",
+                      position: "relative",
+                      boxShadow: entry.isDirectory ? "none" : "inset 0 0 0 0.5px var(--apple-sep)",
+                    }}
+                  >
+                    {entry.isDirectory ? (
+                      <Folder size={52} color="var(--apple-blue)" fill="var(--apple-blue-tint)" />
+                    ) : thumb ? (
+                      <>
+                        <img
+                          src={thumb}
+                          alt={entry.name}
+                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                          loading="lazy"
+                        />
+                        {isVideo && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              width: 28,
+                              height: 28,
+                              borderRadius: "50%",
+                              background: "rgba(0,0,0,0.65)",
+                              color: "#fff",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            <Play size={13} fill="#fff" />
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+                        {isVideo ? (
+                          <Film size={32} color="var(--apple-label-2)" />
+                        ) : ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "svg"].includes(ext) ? (
+                          <ImageIcon size={32} color="var(--apple-label-2)" />
+                        ) : (
+                          <FileIcon size={32} color="var(--apple-label-2)" />
+                        )}
+                        {ext && (
+                          <span style={{ fontSize: 10, fontWeight: 700, color: "var(--apple-label-3)", textTransform: "uppercase" }}>
+                            {ext}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <span
                     style={{
-                      fontSize: 13.5,
+                      fontSize: 13,
                       fontWeight: 500,
                       textAlign: "center",
                       wordBreak: "break-word",
-                      lineHeight: 1.35,
+                      lineHeight: 1.3,
                       maxWidth: "100%",
+                      display: "-webkit-box",
+                      WebkitLineClamp: 2,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
                     }}
                   >
                     {entry.name}
                   </span>
+                  {!entry.isDirectory && (
+                    <span style={{ fontSize: 11.5, color: "var(--apple-label-3)" }}>
+                      {formatFileSize(entry.sizeBytes)}
+                    </span>
+                  )}
                 </button>
               );
             })}
