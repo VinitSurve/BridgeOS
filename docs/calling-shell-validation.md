@@ -124,6 +124,13 @@ VOICE_CALL=OK(state=1)
       - Verified on **Redmi 10 Prime (`22011119TI`, Android 13 / MIUI 14)** + **MacBook Air M5 (`macOS 27.2.1`)**.
       - `AVAudioPlayerNode` underrun count is not yet instrumented on macOS.
       - Remote cross-network (`mobile data ↔ Wi-Fi`) cellular call audio requires wiring `BRCA` frames into BridgeOS's authenticated WebRTC audio transport.
+  - **Cable-Free Same-Wi-Fi Verification (`192.168.0.100:34741`, `2026-12-28`, `task-3758`, 16 s total):**
+    - `--auth-fail-test`: **`PASSED`** (`mac_rc=3`, `SecurityException: HMAC authentication failed`).
+    - `--synthetic-test`: **`PASSED`** (`sent=100 echoed=100 seqOrDataMismatch=0 pingRttMs=22 maxFrameRttMs=337`).
+    - `--phase-a` (Mac mic → Wi-Fi → Android helper, no cellular UL): **`PASSED`** (`pingRttMs=17`, `txSent=149 txDrop=0 txErrs=0`, `ulFrames=149 nonZero=142 maxPeak=362 seqGaps=0 maxTransitMs=0`).
+    - `--phase-b` (Android synthetic 440 Hz DL → Wi-Fi → Mac speakers): **`PASSED`** (`rxFrames=99 rxNonZero=99 rxDrop=6 rxSeqGaps=0 rxMaxPeak=4000`, `dlSent=100`).
+    - `--phase-c` (idle `MODE_NORMAL` check): **`PASSED`** (`reason=no_active_call`, `resources released cleanly.`).
+    - *(Note: real-SIM call audio over Wi-Fi without USB cable has **not yet** been tested on a live call; awaiting active consenting call.)*
 
 ### Passive Live Call Probe Timeout Log (`task-3515`)
 ```
