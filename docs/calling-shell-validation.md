@@ -15,10 +15,10 @@ Reference Investigated: **NectarLink** (`thtbee/nectarlink`, GPL-3.0 — archite
 | **Telephony RX/TX Hardware Devices** | **PASSED** | `inputs=hasTelephony=true` (`18:22011119TI`), `outputs=hasTelephony=true` (`18:22011119TI`) |
 | **Audio API Availability (`MODE_NORMAL` dry check)** | **PASSED (dry)** | `isPstnCallAudioInterceptable=true`; `getCallDownlinkExtractionAudioRecord` & `getCallUplinkInjectionAudioTrack` passed permission checks (threw only `IllegalStateException: not available in mode MODE_NORMAL`); `VOICE_DOWNLINK=OK(state=1)`, `VOICE_CALL=OK(state=1)` |
 | **Non-Cellular `uid=2000` PCM Loopback (`--mic-loopback`)** | **PASSED** | 4 s diagnostic (silent output track, no audio stored): `reads=198`, `nonZero=196`, `maxPeak=1995`, `rms=-47.4 to -48.8 dBFS`, `writes=198`, `writeErrs=0`, `underruns=0`, `recSession=59265` (`15:22011119TI`), `trkSession=59273` (`2:22011119TI`) |
-| **Real SIM `MODE_IN_CALL` API Initialization** | **NOT RUN** | Awaits an active external SIM call (no second phone currently available) |
-| **Real SIM Downlink Verification** | **NOT RUN** | Awaits external caller |
-| **Real SIM Uplink Verification** | **NOT RUN** | Awaits external caller + explicit user initiation/consent (zero tone injection performed) |
-| **Full-Duplex Live Verification** | **NOT RUN** | Cannot be marked complete until an external caller confirms hearing Mac mic and Mac receives caller voice |
+| **Real SIM `MODE_IN_CALL` API Initialization** | **PASSED** | `task-3558` (`2026-12-28 15:07:06`): `uplinkInit=OK state=1 session=59377 routed=18:22011119TI` (`TYPE_TELEPHONY` TX) and `downlink=REDIRECTED state=1 session=59385 routed=18:22011119TI` (`TYPE_TELEPHONY` RX). |
+| **Real SIM Downlink Verification** | **PASSED** | Live incoming cellular SIM call (`task-3558`, >85 s): `reads=4227`, `readErrs=0`, `samples=1352640`, `nonZero=3840`, steady `16 kHz / 20 ms`, speech peaks up to **`17925` (`-13.2 dBFS`)**, pauses `-88.4 to -99.3 dBFS`, `routed=18:22011119TI`. **Zero audio stored, zero uplink injected.** |
+| **Real SIM Uplink Verification** | **NOT RUN** | Requires explicit user authorization (`--uplink-live --confirm-uplink`). |
+| **Full-Duplex Live Verification** | **NOT RUN** | Cannot be marked complete until an external caller confirms hearing Mac mic while Mac simultaneously receives caller voice. |
 
 ---
 
@@ -52,6 +52,27 @@ VOICE_CALL=OK(state=1)
 
 ### API-33 Compatibility Catch During Loopback
 - `AudioTrack.Builder.setContext(Context)` threw `NoSuchMethodError` on Android 13 (SDK 33); removing `.setContext(ctx)` on `AudioTrack.Builder` resolved it cleanly (`AudioRecord.Builder.setContext(ctx)` works on SDK 33).
+
+### Real-SIM Passive Downlink Milestone (`task-3558`, `2026-12-28`)
+```
+[2026-12-28 15:07:06.170] [POC] uid=2000 sdk=33 model=22011119TI mode=MODE_IN_CALL(2)
+[2026-12-28 15:07:06.221] [CALL] activeCheck audioMode=MODE_IN_CALL(2)
+[2026-12-28 15:07:06.328] [CALL] uplinkInit=OK state=1 session=59377 routed=18:22011119TI
+[CALL] downlink=REDIRECTED state=1 session=59385 routed=18:22011119TI
+[2026-12-28 15:07:06.541] [CALL] passive watch-call mode: uplink AudioTrack initialized & released without writing audio.
+[2026-12-28 15:07:07.554] [CALL:DL] mode=MODE_IN_CALL(2) reads=47   readErrs=0 samples=15040   nonZero=47   peak=9570  rms=-17.8 dBFS routed=18:22011119TI
+[2026-12-28 15:07:16.594] [CALL:DL] mode=MODE_IN_CALL(2) reads=499  readErrs=0 samples=159680  nonZero=449  peak=17073 rms=-13.1 dBFS routed=18:22011119TI
+[2026-12-28 15:08:19.095] [CALL:DL] mode=MODE_IN_CALL(2) reads=3624 readErrs=0 samples=1159680 nonZero=3258 peak=17925 rms=-16.1 dBFS routed=18:22011119TI
+[2026-12-28 15:08:31.156] [CALL:DL] mode=MODE_IN_CALL(2) reads=4227 readErrs=0 samples=1352640 nonZero=3840 peak=4     rms=-93.4 dBFS routed=18:22011119TI
+```
+- Probe cleanly stopped after the milestone capture; two older background probe processes (`13631`, `14450`) were cleaned up afterward (`NONE_RUNNING`).
+
+### Uplink Audio Inspection & Transport Readiness
+- **Android Uplink API (`getCallUplinkInjectionAudioTrack`)**: Already initialized cleanly (`state=1`, `session=59377`, `routed=18:22011119TI` `TYPE_TELEPHONY` TX).
+- **Audio Format:** `16,000 Hz`, mono (`1 ch`), `16-bit signed little-endian PCM` (`32 KB/s` each way, `640 bytes / 20 ms` chunk).
+- **Buffering & Latency:** `CallAudioLiveTest` reads `640 B` chunks with odd-byte carryover framing (`total - total % 2`) and writes using `AudioTrack.WRITE_NON_BLOCKING` so Mac clock drift cannot stall or accumulate unbounded latency. Estimated local USB pipe latency is ~`40–80 ms` (Mac `1024`-frame tap + `adb` stdin + `AudioTrack` internal buffer).
+- **Mac-Side Bridge Prepared (NOT run automatically):** `tools/call-audio-probe/mac_pcm_bridge.swift` compiled to `tools/call-audio-probe/build_mac/mac_pcm_bridge` (`64 KB`, `AVAudioEngine` + `AVAudioConverter` -> `16 kHz mono s16le` stdout, stdin -> Mac speakers/headphones, zero disk recording).
+- **Remaining Uplink Work Classification:** **Both** — (1) **transport integration** (piping live Mac mic PCM ↔ Android `uid=2000` helper over authenticated local/remote link instead of a raw CLI pipe), and (2) **unverified HAL audio routing** (even though `getCallUplinkInjectionAudioTrack()` initialized with `routed=18:22011119TI`, actual audibility to the far-end caller on Redmi's MediaTek Helio G88 HAL is **not yet proven** until the user authorizes a live `--uplink-live` test).
 
 ### Passive Live Call Probe Timeout Log (`task-3515`)
 ```
