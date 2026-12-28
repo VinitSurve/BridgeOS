@@ -41,19 +41,28 @@ class StorageMediaProvider(private val context: Context) {
     }
 
     fun listDirectory(virtualPath: String, query: String? = null): JSONObject {
+        val t0 = System.nanoTime()
         val clean = PathSanitizer.sanitizeRemotePath(virtualPath) ?: "/"
         val dir = resolveSafeFile(clean)
         val entriesArr = JSONArray()
         if (dir != null && dir.exists() && dir.isDirectory) {
-            val children = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
+            val rawFiles = dir.listFiles() ?: emptyArray()
+            val filtered = if (query.isNullOrBlank()) {
+                rawFiles.toList()
+            } else {
+                rawFiles.filter { it.name.contains(query, ignoreCase = true) }
+            }
+            val children = filtered.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+            val prefix = if (clean == "/") "" else clean
+            val mimeMap = MimeTypeMap.getSingleton()
             for (child in children) {
-                if (!query.isNullOrBlank() && !child.name.contains(query, ignoreCase = true)) continue
-                val rel = "/" + child.canonicalFile.relativeTo(storageRoot.canonicalFile).path.replace(File.separatorChar, '/')
-                val ext = child.extension.lowercase()
-                val mime = if (child.isDirectory) {
+                val rel = "$prefix/${child.name}"
+                val isDir = child.isDirectory
+                val ext = if (isDir) "" else child.extension.lowercase()
+                val mime = if (isDir) {
                     "inode/directory"
                 } else {
-                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    mimeMap.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                 }
                 entriesArr.put(
                     JSONObject().apply {
@@ -61,17 +70,19 @@ class StorageMediaProvider(private val context: Context) {
                         put("name", child.name)
                         put("path", rel)
                         put("parentPath", clean)
-                        put("isDirectory", child.isDirectory)
-                        put("sizeBytes", if (child.isDirectory) 0L else child.length())
+                        put("isDirectory", isDir)
+                        put("sizeBytes", if (isDir) 0L else child.length())
                         put("mimeType", mime)
                         put("modifiedAt", child.lastModified())
                     },
                 )
             }
         }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return JSONObject().apply {
             put("path", clean)
             put("entries", entriesArr)
+            put("elapsedMs", elapsedMs)
         }
     }
 

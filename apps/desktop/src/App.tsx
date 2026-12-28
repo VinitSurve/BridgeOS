@@ -108,6 +108,12 @@ export function App() {
   const [quickLookStreamUrl, setQuickLookStreamUrl] = useState<string | null>(null);
   const [quickLookStreamProgress, setQuickLookStreamProgress] = useState<{ loaded: number; total: number } | null>(null);
   const streamChunksRef = useRef<{ path: string; chunks: Uint8Array[]; loaded: number; mimeType: string } | null>(null);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesLatencyMs, setFilesLatencyMs] = useState<number | null>(null);
+  const [dirHistory, setDirHistory] = useState<{ stack: string[]; idx: number }>({ stack: ["/"], idx: 0 });
+  const dirCacheRef = useRef<Map<string, FileEntry[]>>(new Map());
+  const activeDirTargetRef = useRef<string>("/");
+  const dirReqStartRef = useRef<number>(0);
   const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
   const [smsStatusNote, setSmsStatusNote] = useState<string | undefined>();
@@ -473,10 +479,24 @@ export function App() {
         }
         break;
       }
-      case "files.list_res":
-        if (typeof payload.path === "string") setCurrentPath(payload.path);
-        if (Array.isArray(payload.entries)) setFileEntries(payload.entries as FileEntry[]);
+      case "files.list_res": {
+        const resPath = typeof payload.path === "string" ? payload.path : "";
+        if (resPath && activeDirTargetRef.current && resPath !== activeDirTargetRef.current) {
+          break; // Stale response from earlier folder
+        }
+        if (resPath) setCurrentPath(resPath);
+        if (Array.isArray(payload.entries)) {
+          const list = payload.entries as FileEntry[];
+          setFileEntries(list);
+          if (resPath) dirCacheRef.current.set(resPath, list);
+        }
+        setFilesLoading(false);
+        if (dirReqStartRef.current > 0) {
+          setFilesLatencyMs(Math.round(performance.now() - dirReqStartRef.current));
+          dirReqStartRef.current = 0;
+        }
         break;
+      }
       case "files.transfer_chunk": {
         const transferId = String(payload.transferId ?? "");
         const fileName = String(payload.fileName ?? "download.bin");
@@ -1758,6 +1778,42 @@ export function App() {
               entries={fileEntries}
               transfers={transfers}
               thumbnails={fileThumbnails}
+              isLoading={filesLoading}
+              lastLatencyMs={filesLatencyMs}
+              canGoBack={dirHistory.idx > 0}
+              canGoForward={dirHistory.idx < dirHistory.stack.length - 1}
+              onBack={() => {
+                if (dirHistory.idx <= 0) return;
+                const nextIdx = dirHistory.idx - 1;
+                const target = dirHistory.stack[nextIdx] ?? "/";
+                setDirHistory({ stack: dirHistory.stack, idx: nextIdx });
+                activeDirTargetRef.current = target;
+                setCurrentPath(target);
+                const cached = dirCacheRef.current.get(target);
+                if (cached) setFileEntries(cached);
+                else setFilesLoading(true);
+                dirReqStartRef.current = performance.now();
+                void sendMessage("files.list_req", { path: target });
+              }}
+              onForward={() => {
+                if (dirHistory.idx >= dirHistory.stack.length - 1) return;
+                const nextIdx = dirHistory.idx + 1;
+                const target = dirHistory.stack[nextIdx] ?? "/";
+                setDirHistory({ stack: dirHistory.stack, idx: nextIdx });
+                activeDirTargetRef.current = target;
+                setCurrentPath(target);
+                const cached = dirCacheRef.current.get(target);
+                if (cached) setFileEntries(cached);
+                else setFilesLoading(true);
+                dirReqStartRef.current = performance.now();
+                void sendMessage("files.list_req", { path: target });
+              }}
+              onRefresh={() => {
+                dirCacheRef.current.delete(currentPath);
+                setFilesLoading(true);
+                dirReqStartRef.current = performance.now();
+                void sendMessage("files.list_req", { path: currentPath });
+              }}
               onRequestThumbnail={(entry) => {
                 void sendMessage("files.thumbnail_req", { path: entry.path });
               }}
@@ -1774,20 +1830,53 @@ export function App() {
               }}
               onNavigate={(path) => {
                 const safe = sanitizeRemotePath(path);
-                if (safe.ok) sendMessage("files.list_req", { path: safe.normalized });
+                if (!safe.ok) return;
+                const target = safe.normalized;
+                activeDirTargetRef.current = target;
+                if (target !== currentPath) {
+                  setDirHistory((prev) => {
+                    const sliced = prev.stack.slice(0, prev.idx + 1);
+                    if (sliced[sliced.length - 1] === target) return prev;
+                    return { stack: [...sliced, target], idx: sliced.length };
+                  });
+                }
+                setCurrentPath(target);
+                const cached = dirCacheRef.current.get(target);
+                if (cached) {
+                  setFileEntries(cached);
+                  setFilesLoading(false);
+                } else {
+                  setFileEntries([]);
+                  setFilesLoading(true);
+                }
+                dirReqStartRef.current = performance.now();
+                void sendMessage("files.list_req", { path: target });
               }}
-              onSearch={(query) => sendMessage("files.list_req", { path: currentPath, query })}
-              onUploadPick={handleUploadPick}
+              onSearch={(query) => {
+                activeDirTargetRef.current = query ? "" : currentPath;
+                setFilesLoading(true);
+                dirReqStartRef.current = performance.now();
+                void sendMessage("files.list_req", { path: currentPath, query });
+              }}
+              onUploadPick={() => {
+                dirCacheRef.current.delete(currentPath);
+                handleUploadPick();
+              }}
               onDownload={handleDownloadFile}
-              onMkdir={(folderName) =>
-                sendMessage("files.mkdir_req", {
+              onMkdir={(folderName) => {
+                dirCacheRef.current.delete(currentPath);
+                void sendMessage("files.mkdir_req", {
                   path: currentPath === "/" ? `/${folderName}` : `${currentPath}/${folderName}`,
-                })
-              }
-              onRename={(entry, newName) =>
-                sendMessage("files.rename_req", { path: entry.path, newName })
-              }
-              onDelete={(entry) => sendMessage("files.delete_req", { path: entry.path })}
+                });
+              }}
+              onRename={(entry, newName) => {
+                dirCacheRef.current.delete(currentPath);
+                void sendMessage("files.rename_req", { path: entry.path, newName });
+              }}
+              onDelete={(entry) => {
+                dirCacheRef.current.delete(currentPath);
+                void sendMessage("files.delete_req", { path: entry.path });
+              }}
               onTransferAction={handleTransferControl}
             />
           )}

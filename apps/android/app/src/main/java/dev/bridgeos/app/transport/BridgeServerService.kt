@@ -138,6 +138,10 @@ class BridgeServerService : Service() {
         Thread(r, "BridgeControlFIFO").apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private val controlScope = CoroutineScope(SupervisorJob() + controlFifoDispatcher)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val mediaIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(3))
+    private val currentBrowseDir = java.util.concurrent.atomic.AtomicReference<String>("/")
+    private val thumbnailInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     lateinit var crypto: CryptoManager
         private set
@@ -533,6 +537,7 @@ class BridgeServerService : Service() {
         pairingSocket?.close(1000, "Service stopped")
         scope.cancel()
         controlScope.cancel()
+        mediaIoScope.cancel()
         controlFifoDispatcher.close()
     }
 
@@ -1396,31 +1401,48 @@ class BridgeServerService : Service() {
             "files.list_req" -> {
                 val path = p.optString("path", "/")
                 val query = p.optString("query", "").takeIf { it.isNotEmpty() }
+                if (query == null) currentBrowseDir.set(path)
                 val res = storageProvider.listDirectory(path, query)
+                Log.i(TAG, "[FILES] list path=$path count=${res.optJSONArray("entries")?.length() ?: 0} androidMs=${res.optLong("elapsedMs", -1)}")
                 sendSignedToActiveMac("files.list_res", res)
             }
             "files.thumbnail_req" -> {
                 val path = p.optString("path", "")
-                val thumb = storageProvider.generateFileThumbnail(path)
-                if (thumb != null) {
-                    sendSignedToActiveMac(
-                        "files.thumbnail_res",
-                        JSONObject()
-                            .put("path", path)
-                            .put("dataB64", thumb.first)
-                            .put("mimeType", thumb.second),
-                    )
+                val reqDir = path.substringBeforeLast('/').ifEmpty { "/" }
+                val activeDir = currentBrowseDir.get()
+                if (activeDir == reqDir && thumbnailInFlight.add(path)) {
+                    mediaIoScope.launch {
+                        try {
+                            if (currentBrowseDir.get() != reqDir) return@launch
+                            val thumb = storageProvider.generateFileThumbnail(path)
+                            if (thumb != null && currentBrowseDir.get() == reqDir) {
+                                sendSignedToActiveMac(
+                                    "files.thumbnail_res",
+                                    JSONObject()
+                                        .put("path", path)
+                                        .put("dataB64", thumb.first)
+                                        .put("mimeType", thumb.second),
+                                )
+                            }
+                        } finally {
+                            thumbnailInFlight.remove(path)
+                        }
+                    }
                 }
             }
             "files.preview_req" -> {
                 val path = p.optString("path", "")
-                sendSignedToActiveMac("files.preview_res", storageProvider.loadFilePreview(path))
+                mediaIoScope.launch {
+                    sendSignedToActiveMac("files.preview_res", storageProvider.loadFilePreview(path))
+                }
             }
             "files.stream_req" -> {
                 val path = p.optString("path", "")
                 val offset = p.optLong("offset", 0L)
                 val length = p.optInt("length", 256 * 1024)
-                sendSignedToActiveMac("files.stream_res", storageProvider.readFileStreamChunk(path, offset, length))
+                mediaIoScope.launch {
+                    sendSignedToActiveMac("files.stream_res", storageProvider.readFileStreamChunk(path, offset, length))
+                }
             }
             "files.mkdir_req" -> {
                 val path = p.optString("path", "")

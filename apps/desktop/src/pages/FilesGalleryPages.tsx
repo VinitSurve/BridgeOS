@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpDown,
   ChevronLeft,
@@ -39,6 +39,13 @@ interface FilesPageProps {
   entries: FileEntry[];
   transfers: FileTransferState[];
   thumbnails?: Record<string, string>;
+  isLoading?: boolean;
+  lastLatencyMs?: number | null;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onBack?: () => void;
+  onForward?: () => void;
+  onRefresh?: () => void;
   onRequestThumbnail?: (entry: FileEntry) => void;
   onPreview?: (entry: FileEntry) => void;
   onNavigate: (path: string) => void;
@@ -64,6 +71,13 @@ export function FilesPage({
   entries,
   transfers,
   thumbnails = {},
+  isLoading = false,
+  lastLatencyMs = null,
+  canGoBack = false,
+  canGoForward = false,
+  onBack,
+  onForward,
+  onRefresh,
   onRequestThumbnail,
   onPreview,
   onNavigate,
@@ -87,32 +101,70 @@ export function FilesPage({
     null,
   );
 
+  const requestedThumbsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
-    if (!connected || !onPreview) return;
+    setSelectedId(null);
+  }, [currentPath]);
+
+  useEffect(() => {
+    if (!connected) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.key === " " && selectedId) {
+      if (e.key === " " && selectedId && onPreview) {
         const entry = entries.find((item) => item.id === selectedId);
         if (entry && !entry.isDirectory) {
           e.preventDefault();
           onPreview(entry);
         }
+      } else if (e.key === "Enter" && selectedId) {
+        const entry = entries.find((item) => item.id === selectedId);
+        if (entry) {
+          e.preventDefault();
+          if (entry.isDirectory) onNavigate(entry.path);
+          else onPreview?.(entry);
+        }
+      } else if ((e.key === "Backspace" || (e.metaKey && e.key === "ArrowUp")) && currentPath !== "/") {
+        e.preventDefault();
+        const segs = currentPath.split("/").filter(Boolean);
+        onNavigate("/" + segs.slice(0, -1).join("/"));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [connected, entries, onPreview, selectedId]);
+  }, [connected, currentPath, entries, onNavigate, onPreview, selectedId]);
 
   useEffect(() => {
     if (!connected || !onRequestThumbnail) return;
     const thumbExts = new Set(["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "mp4", "mov", "mkv", "webm", "pdf"]);
     const candidates = entries
-      .filter((e) => !e.isDirectory && !thumbnails[e.path])
+      .filter((e) => !e.isDirectory && !thumbnails[e.path] && !requestedThumbsRef.current.has(e.path))
       .filter((e) => thumbExts.has((e.name.split(".").pop() || "").toLowerCase()))
-      .slice(0, 24);
-    candidates.forEach((e) => onRequestThumbnail(e));
-  }, [connected, entries, onRequestThumbnail, thumbnails]);
+      .slice(0, 36);
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    const timers: number[] = [];
+    const batchSize = 6;
+    for (let i = 0; i < candidates.length; i += batchSize) {
+      const batch = candidates.slice(i, i + batchSize);
+      const t = window.setTimeout(() => {
+        if (cancelled) return;
+        for (const item of batch) {
+          if (!requestedThumbsRef.current.has(item.path)) {
+            requestedThumbsRef.current.add(item.path);
+            onRequestThumbnail(item);
+          }
+        }
+      }, (i / batchSize) * 45);
+      timers.push(t);
+    }
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [connected, currentPath, entries, onRequestThumbnail]);
 
   if (!connected) {
     return (
@@ -152,13 +204,13 @@ export function FilesPage({
     <div onClick={() => contextMenu && setContextMenu(null)} style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <PageHeader
         title="Files"
-        subtitle={`${filtered.length} items in ${currentPath === "/" ? "Phone Storage" : currentPath}`}
+        subtitle={`${filtered.length} items in ${currentPath === "/" ? "Phone Storage" : currentPath}${lastLatencyMs != null ? ` · ${lastLatencyMs} ms` : ""}${isLoading ? " · Updating…" : ""}`}
         action={
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <button type="button" className="btn" onClick={() => setShowNewFolder((prev) => !prev)}>
               <FolderPlus size={15} /> New Folder
             </button>
-            <button type="button" className="btn" onClick={() => onNavigate(currentPath)}>
+            <button type="button" className="btn" onClick={() => (onRefresh ? onRefresh() : onNavigate(currentPath))}>
               <RefreshCw size={15} /> Refresh
             </button>
             <button type="button" className="btn btn-primary btn-lg" onClick={onUploadPick}>
@@ -174,19 +226,33 @@ export function FilesPage({
         style={{
           padding: "12px 16px",
           display: "flex",
-          gap: 12,
+          gap: 10,
           alignItems: "center",
           flexWrap: "wrap",
         }}
       >
-        <button
-          type="button"
-          className="btn"
-          disabled={currentPath === "/"}
-          onClick={() => onNavigate(parentPath || "/")}
-        >
-          <ChevronLeft size={16} /> Back
-        </button>
+        <div style={{ display: "inline-flex", gap: 4 }}>
+          <button
+            type="button"
+            className="btn"
+            disabled={!canGoBack && currentPath === "/"}
+            onClick={() => (onBack ? onBack() : onNavigate(parentPath || "/"))}
+            title="Back"
+            aria-label="Back"
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!canGoForward}
+            onClick={() => onForward?.()}
+            title="Forward"
+            aria-label="Forward"
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 3, flex: 1, minWidth: 180, overflowX: "auto" }}>
           <button
@@ -282,7 +348,21 @@ export function FilesPage({
 
       {/* Finder List / Icon Canvas */}
       <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-        {filtered.length === 0 ? (
+        {isLoading && filtered.length === 0 ? (
+          <div style={{ padding: 18, display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(156px, 1fr))", gap: 14 }}>
+            {Array.from({ length: 8 }).map((_, idx) => (
+              <div
+                key={idx}
+                style={{
+                  height: 138,
+                  borderRadius: 12,
+                  background: "var(--bg-elevated)",
+                  opacity: 0.55,
+                }}
+              />
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="empty-state">No files or folders in {currentPath}.</div>
         ) : viewMode === "list" ? (
           <div>
@@ -339,7 +419,10 @@ export function FilesPage({
                       padding: "8px 18px",
                       background: isSelected ? "var(--apple-blue-tint)" : undefined,
                     }}
-                    onClick={() => setSelectedId(entry.id)}
+                    onClick={() => {
+                      setSelectedId(entry.id);
+                      if (entry.isDirectory) onNavigate(entry.path);
+                    }}
                     onDoubleClick={() => (entry.isDirectory ? onNavigate(entry.path) : onPreview?.(entry))}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -437,8 +520,11 @@ export function FilesPage({
                 <button
                   key={entry.id}
                   type="button"
-                  onClick={() => setSelectedId(entry.id)}
-                  onDoubleClick={() => (entry.isDirectory ? onNavigate(entry.path) : onPreview?.(entry))}
+                  onClick={() => {
+                    setSelectedId(entry.id);
+                    if (entry.isDirectory) onNavigate(entry.path);
+                  }}
+                  onDoubleClick={() => (!entry.isDirectory ? onPreview?.(entry) : undefined)}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setSelectedId(entry.id);
