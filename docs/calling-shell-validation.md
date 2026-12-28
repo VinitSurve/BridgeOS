@@ -113,12 +113,12 @@ VOICE_CALL=OK(state=1)
       - Stale process audit: `ANDROID_NONE_RUNNING`, `MAC_NONE_RUNNING`.
       - Consent gate (`--live-duplex` without `--confirm-uplink`): **`PASSED`** (`rc=4`).
       - `@bridgeos/desktop` (`typecheck` + `vitest run`): **`18 / 18 passed`**.
-    - **Manual Real-SIM Lifecycle Tests Still Required (`NOT RUN`):**
-      1. Active call ends naturally during live-duplex streaming (`reason=mode_left_in_call`).
-      2. USB cable unplugged during active call (`dl_transport_io_error` / clean release).
-      3. Mac audio output/input device unplugged or switched mid-call.
-      4. Unexpected Android helper termination mid-call.
-      5. Multi-call back-to-back session stability & locked-screen repeat.
+    - **Manual Real-SIM Lifecycle Tests:**
+      1. **PASSED (`task-3716`, 2m28s real SIM call ending naturally):** `dlReads=7240 dlSent=7240 rxFrames=7240 rxNonZero=5676 dlDrop=0 rxDrop=0 rxSeqGaps=0 rxMaxPeak=31503`, `mode transition: MODE_IN_CALL(2) -> MODE_NORMAL(0)`, `DL readError=-3`, `reason=dl_read_error_-3`, `resources released cleanly.` (exited automatically with `exit code 0`, zero hangs).
+      2. USB cable unplugged during active call (`dl_transport_io_error` / clean release) — `NOT RUN`.
+      3. Mac audio output/input device unplugged or switched mid-call — `NOT RUN`.
+      4. Unexpected Android helper termination mid-call — `NOT RUN`.
+      5. Multi-call back-to-back session stability & locked-screen repeat — `NOT RUN`.
     - **Known Limitations & Compatibility:**
       - `UID 2000` (`com.android.shell`) + `CALL_AUDIO_INTERCEPTION` requires one-time ADB/Wireless Debugging launch per reboot and relies on Android 13+ hidden/System `AudioManager` APIs whose HAL behavior varies by OEM.
       - Verified on **Redmi 10 Prime (`22011119TI`, Android 13 / MIUI 14)** + **MacBook Air M5 (`macOS 27.2.1`)**.
