@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { WebRtcCallAudioClient } from "./services/webrtcCallAudio";
 import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
@@ -98,6 +99,7 @@ export function App() {
   const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
   const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
   const [callAudioBridge, setCallAudioBridge] = useState<CallAudioBridgeStatus | null>(null);
+  const webrtcCallAudioRef = useRef<WebRtcCallAudioClient | null>(null);
   const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
   const [smsStatusNote, setSmsStatusNote] = useState<string | undefined>();
@@ -640,6 +642,22 @@ export function App() {
         );
         break;
       }
+      case "calls.audio_frame": {
+        if (typeof payload.pcmB64 === "string") {
+          webrtcCallAudioRef.current?.playDownlinkFrame(payload.pcmB64);
+        }
+        break;
+      }
+      case "calls.audio_bridge_status": {
+        setCallAudioBridge(payload as unknown as CallAudioBridgeStatus);
+        break;
+      }
+      case "calls.audio_bridge_res": {
+        if (!Boolean(payload.ok) && typeof payload.error === "string") {
+          setCallActionFeedback(payload.error);
+        }
+        break;
+      }
       case "sms.threads_res":
         if (Array.isArray(payload.threads)) setSmsThreads(payload.threads as SmsThread[]);
         break;
@@ -904,6 +922,67 @@ export function App() {
       cancelled = true;
     };
   }, [authState, sendMessage, settings.autoReconnect, transportMode]);
+
+  // Zero-touch auto-discovery & reconnect on fresh launch or when lastTargetRef is unavailable
+  // Priority: USB (ADB ready) -> LAN (discovered or saved IP) -> Remote WebRTC
+  useEffect(() => {
+    if (
+      transportMode !== "disconnected" ||
+      !settings.autoReconnect ||
+      manualDisconnectRef.current ||
+      pairedDevices.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let attempt = 0;
+
+    const tryZeroTouchConnect = async () => {
+      while (!cancelled && transportModeRef.current === "disconnected" && !manualDisconnectRef.current) {
+        const delayMs = attempt === 0 ? 1500 : Math.min(30_000, 3000 * 2 ** (attempt - 1));
+        attempt++;
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (
+          cancelled ||
+          transportModeRef.current !== "disconnected" ||
+          manualDisconnectRef.current ||
+          pairedDevices.length === 0
+        ) {
+          return;
+        }
+
+        const primaryDevice = pairedDevices[0];
+        try {
+          const readyUsb = adbDevices.find((d) => d.state === "device");
+          if (readyUsb) {
+            await desktopApi.connectUsbBridge(readyUsb.serial);
+            return;
+          }
+
+          const lanHost = lanDevices[0]?.host;
+          const lanPort = lanDevices[0]?.port || 28183;
+          if (lanHost) {
+            await desktopApi.connectLanBridge(lanHost, lanPort);
+            return;
+          }
+
+          if (primaryDevice?.deviceId && settings.signalingUrl) {
+            await handleConnectRemote(primaryDevice.deviceId);
+            await new Promise((r) => setTimeout(r, 9000));
+            if (cancelled || transportModeRef.current !== "disconnected") return;
+          }
+        } catch {
+          // Retry with exponential backoff
+        }
+      }
+    };
+
+    tryZeroTouchConnect();
+    return () => {
+      cancelled = true;
+    };
+  }, [adbDevices, lanDevices, pairedDevices, settings.autoReconnect, settings.signalingUrl, transportMode]);
 
   // Listen to Mac network changes (online/offline) and Mac sleep/wake clock jumps for WebRTC recovery
   useEffect(() => {
@@ -1522,6 +1601,33 @@ export function App() {
               activeCall={activeCall}
               callAudioBridge={callAudioBridge}
               onCallAudioAction={(action) => {
+                if (transportMode === "webrtc_direct" || transportMode === "webrtc_turn") {
+                  if (action === "stop") {
+                    webrtcCallAudioRef.current?.stop();
+                    void sendMessage("calls.audio_bridge_req", { action: "stop" });
+                    return;
+                  }
+                  if (!webrtcCallAudioRef.current) {
+                    webrtcCallAudioRef.current = new WebRtcCallAudioClient();
+                  }
+                  const mode = action === "start_duplex" ? "live-duplex" : "passive";
+                  const confirmUplink = action === "start_duplex";
+                  void sendMessage("calls.audio_bridge_req", {
+                    action: "start",
+                    mode,
+                    confirmUplink,
+                  });
+                  if (action === "start_duplex") {
+                    webrtcCallAudioRef.current
+                      .startMicUplink((seq, tsMs, pcmB64) => {
+                        void sendMessage("calls.audio_frame", { seq, tsMs, pcmB64 });
+                      })
+                      .catch((e: unknown) => setCallActionFeedback(String(e)));
+                  } else {
+                    webrtcCallAudioRef.current.stopMicUplink();
+                  }
+                  return;
+                }
                 if (action === "stop") {
                   invoke<CallAudioBridgeStatus>("call_audio_stop")
                     .then((st: CallAudioBridgeStatus) => setCallAudioBridge(st))
