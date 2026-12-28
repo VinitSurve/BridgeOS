@@ -84,7 +84,15 @@ VOICE_CALL=OK(state=1)
   - **Root cause fixed during Phase A:** `AVAudioEngine.installTap` coalesced `~100 ms` (`5 × 20 ms`) bursts on macOS, causing `txDrop=28` / `seqGaps=28` with a 4-frame queue; raised bounded drop-oldest queue to `8` frames (`160 ms`) and set `bufferSize: 960`.
   - **Phase A (`--phase-a`, Mac mic → BRCA → Android helper, NO cellular uplink written):** **`PASSED`** — `AUTH_OK pingRttMs=5`, `txSent=144`, **`txDrop=0`**, `txErrs=0` (cellular uplink untouched).
   - **Phase B (`--phase-b`, Android synthetic 440 Hz DL → BRCA → Mac speakers, NO cellular call):** **`PASSED`** — `AUTH_OK pingRttMs=0`, `rxFrames=99`, `rxNonZero=99`, **`rxDrop=0`**, **`rxSeqGaps=0`**, `rxMaxPeak=4000` (helper `dlSent=100`).
-  - **Phase C (`--phase-c`, real SIM passive DL → BRCA → Mac speakers):** Ready (`NOT RUN` — awaiting active call).
+  - **Phase C (`--phase-c`, real SIM passive DL → BRCA → Mac speakers):** **`PASSED` (USER PHYSICALLY CONFIRMED AUDIBILITY, `2026-12-28`)**
+    - Device: `Redmi 10 Prime 2022` (`124c3bf00603`, `22011119TI`, Android 13 / SDK 33, MIUI 14) → `MacBook Air M5` (`macOS 27.2.1`).
+    - Android helper: `[BRCA] READY port=28199 uid=2000 mode=passive`, `[BRCA] AUTH_OK mode=passive`, `[BRCA:CALL] DL_OK session=59505` (stopped via `pkill` at user request while call was still active, so helper exited before printing its final `[BRCA:CALL] DONE dlSent/dlDrop/readErr` summary line; `ANDROID_NONE_RUNNING` verified afterward).
+    - Mac receiver (`mac_brca_client`):
+      - `[PHASE-C] AUTH_OK pingRttMs=349 micTx=false speakerRx=true`
+      - `[PHASE-C] DONE txSent=0 txDrop=0 txErrs=0 rxFrames=4433 rxNonZero=2615 rxDrop=67 rxSeqGaps=0 rxMaxPeak=29747`
+    - Duration: ~`88.7 s` (`4,433 × 20 ms`), `rxDrop=67` (`1.51%` bounded 8-frame queue drop-oldest backpressure), **`rxSeqGaps=0`**, peak **`29,747`** (`~-0.8 dBFS`). Zero Mac mic audio sent (`txSent=0`), zero uplink writes, zero PCM stored.
+    - Cleanup: Verified `ANDROID_NONE_RUNNING` and `MAC_NONE_RUNNING`.
+    - Playback underrun counter is **not yet instrumented** on `AVAudioPlayerNode` (`NOT REPORTED`).
   - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** Ready (`NOT RUN` — consent-gated, disabled by default).
   - **Phase E (Simultaneous full-duplex + caller confirmation):** **`NOT RUN`** — do **not** describe as full-duplex until Phase E passes.
 - **Live SIM Uplink & Full-Duplex:** Still **`NOT RUN`** — requires explicit user confirmation during a real consenting call.
