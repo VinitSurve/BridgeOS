@@ -1399,6 +1399,29 @@ class BridgeServerService : Service() {
                 val res = storageProvider.listDirectory(path, query)
                 sendSignedToActiveMac("files.list_res", res)
             }
+            "files.thumbnail_req" -> {
+                val path = p.optString("path", "")
+                val thumb = storageProvider.generateFileThumbnail(path)
+                if (thumb != null) {
+                    sendSignedToActiveMac(
+                        "files.thumbnail_res",
+                        JSONObject()
+                            .put("path", path)
+                            .put("dataB64", thumb.first)
+                            .put("mimeType", thumb.second),
+                    )
+                }
+            }
+            "files.preview_req" -> {
+                val path = p.optString("path", "")
+                sendSignedToActiveMac("files.preview_res", storageProvider.loadFilePreview(path))
+            }
+            "files.stream_req" -> {
+                val path = p.optString("path", "")
+                val offset = p.optLong("offset", 0L)
+                val length = p.optInt("length", 256 * 1024)
+                sendSignedToActiveMac("files.stream_res", storageProvider.readFileStreamChunk(path, offset, length))
+            }
             "files.mkdir_req" -> {
                 val path = p.optString("path", "")
                 val ok = storageProvider.createDirectory(path)

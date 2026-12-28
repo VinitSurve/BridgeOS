@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { WebRtcCallAudioClient } from "./services/webrtcCallAudio";
+import { QuickLookModal, type FilePreviewPayload } from "./components/QuickLookModal";
 import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
@@ -100,6 +101,13 @@ export function App() {
   const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
   const [callAudioBridge, setCallAudioBridge] = useState<CallAudioBridgeStatus | null>(null);
   const webrtcCallAudioRef = useRef<WebRtcCallAudioClient | null>(null);
+  const [fileThumbnails, setFileThumbnails] = useState<Record<string, string>>({});
+  const [quickLookEntry, setQuickLookEntry] = useState<FileEntry | null>(null);
+  const [quickLookPreview, setQuickLookPreview] = useState<FilePreviewPayload | null>(null);
+  const [quickLookLoading, setQuickLookLoading] = useState(false);
+  const [quickLookStreamUrl, setQuickLookStreamUrl] = useState<string | null>(null);
+  const [quickLookStreamProgress, setQuickLookStreamProgress] = useState<{ loaded: number; total: number } | null>(null);
+  const streamChunksRef = useRef<{ path: string; chunks: Uint8Array[]; loaded: number; mimeType: string } | null>(null);
   const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
   const [smsStatusNote, setSmsStatusNote] = useState<string | undefined>();
@@ -655,6 +663,57 @@ export function App() {
       case "calls.audio_bridge_res": {
         if (!Boolean(payload.ok) && typeof payload.error === "string") {
           setCallActionFeedback(payload.error);
+        }
+        break;
+      }
+      case "files.thumbnail_res": {
+        const path = String(payload.path ?? "");
+        const dataB64 = String(payload.dataB64 ?? "");
+        const mime = String(payload.mimeType ?? "image/jpeg");
+        if (path && dataB64) {
+          setFileThumbnails((prev) => ({ ...prev, [path]: `data:${mime};base64,${dataB64}` }));
+        }
+        break;
+      }
+      case "files.preview_res": {
+        const res = payload as unknown as FilePreviewPayload;
+        setQuickLookPreview(res);
+        setQuickLookLoading(false);
+        if (res.ok && (res.kind === "video" || res.kind === "audio") && res.path) {
+          streamChunksRef.current = { path: res.path, chunks: [], loaded: 0, mimeType: res.mimeType || "video/mp4" };
+          setQuickLookStreamProgress({ loaded: 0, total: res.sizeBytes ?? 0 });
+          void sendMessage("files.stream_req", { path: res.path, offset: 0, length: 262144 });
+        }
+        break;
+      }
+      case "files.stream_res": {
+        const ok = Boolean(payload.ok);
+        const path = String(payload.path ?? "");
+        const dataB64 = String(payload.dataB64 ?? "");
+        const offset = Number(payload.offset ?? 0);
+        const total = Number(payload.totalBytes ?? 0);
+        const eof = Boolean(payload.eof);
+        const mime = String(payload.mimeType ?? "video/mp4");
+        const buf = streamChunksRef.current;
+        if (!ok || !buf || buf.path !== path) break;
+        if (dataB64) {
+          const bin = atob(dataB64);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          buf.chunks.push(arr);
+          buf.loaded += arr.length;
+          buf.mimeType = mime;
+          setQuickLookStreamProgress({ loaded: buf.loaded, total });
+        }
+        if (eof || buf.loaded >= total) {
+          const blob = new Blob(buf.chunks as BlobPart[], { type: buf.mimeType });
+          const url = URL.createObjectURL(blob);
+          setQuickLookStreamUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return url;
+          });
+        } else {
+          void sendMessage("files.stream_req", { path, offset: offset + (dataB64 ? Math.floor((dataB64.length * 3) / 4) : 262144), length: 262144 });
         }
         break;
       }
@@ -1698,6 +1757,21 @@ export function App() {
               currentPath={currentPath}
               entries={fileEntries}
               transfers={transfers}
+              thumbnails={fileThumbnails}
+              onRequestThumbnail={(entry) => {
+                void sendMessage("files.thumbnail_req", { path: entry.path });
+              }}
+              onPreview={(entry) => {
+                setQuickLookEntry(entry);
+                setQuickLookPreview(null);
+                setQuickLookLoading(true);
+                setQuickLookStreamUrl((prev) => {
+                  if (prev) URL.revokeObjectURL(prev);
+                  return null;
+                });
+                setQuickLookStreamProgress(null);
+                void sendMessage("files.preview_req", { path: entry.path });
+              }}
               onNavigate={(path) => {
                 const safe = sanitizeRemotePath(path);
                 if (safe.ok) sendMessage("files.list_req", { path: safe.normalized });
@@ -1715,6 +1789,64 @@ export function App() {
               }
               onDelete={(entry) => sendMessage("files.delete_req", { path: entry.path })}
               onTransferAction={handleTransferControl}
+            />
+          )}
+
+          {quickLookEntry && (
+            <QuickLookModal
+              entry={quickLookEntry}
+              preview={quickLookPreview}
+              loading={quickLookLoading}
+              streamUrl={quickLookStreamUrl}
+              streamProgress={quickLookStreamProgress}
+              hasPrev={fileEntries.findIndex((f) => f.path === quickLookEntry.path && !f.isDirectory) > 0}
+              hasNext={
+                (() => {
+                  const filesOnly = fileEntries.filter((f) => !f.isDirectory);
+                  const idx = filesOnly.findIndex((f) => f.path === quickLookEntry.path);
+                  return idx >= 0 && idx < filesOnly.length - 1;
+                })()
+              }
+              onClose={() => {
+                setQuickLookEntry(null);
+                setQuickLookPreview(null);
+                streamChunksRef.current = null;
+                setQuickLookStreamUrl((prev) => {
+                  if (prev) URL.revokeObjectURL(prev);
+                  return null;
+                });
+              }}
+              onPrev={() => {
+                const filesOnly = fileEntries.filter((f) => !f.isDirectory);
+                const idx = filesOnly.findIndex((f) => f.path === quickLookEntry.path);
+                const prevEntry = idx > 0 ? filesOnly[idx - 1] : undefined;
+                if (prevEntry) {
+                  setQuickLookEntry(prevEntry);
+                  setQuickLookPreview(null);
+                  setQuickLookLoading(true);
+                  setQuickLookStreamUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return null;
+                  });
+                  void sendMessage("files.preview_req", { path: prevEntry.path });
+                }
+              }}
+              onNext={() => {
+                const filesOnly = fileEntries.filter((f) => !f.isDirectory);
+                const idx = filesOnly.findIndex((f) => f.path === quickLookEntry.path);
+                const nextEntry = idx >= 0 && idx < filesOnly.length - 1 ? filesOnly[idx + 1] : undefined;
+                if (nextEntry) {
+                  setQuickLookEntry(nextEntry);
+                  setQuickLookPreview(null);
+                  setQuickLookLoading(true);
+                  setQuickLookStreamUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return null;
+                  });
+                  void sendMessage("files.preview_req", { path: nextEntry.path });
+                }
+              }}
+              onDownload={handleDownloadFile}
             />
           )}
 

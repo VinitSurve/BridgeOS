@@ -275,112 +275,66 @@ export function PhonePage({
         </div>
       )}
 
-      <div className="grid-2" style={{ alignItems: "stretch" }}>
+      <div className="phone-layout">
         {/* Tactile Apple Keypad */}
-        <div
-          className="card"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 18,
-            padding: "26px 22px",
-          }}
-        >
+        <div className="card phone-dialer-card">
           <input
-            className="tabular"
+            className="tabular phone-number-display"
             placeholder="Enter phone number"
             value={dialInput}
             onChange={(e) => setDialInput(e.target.value)}
-            style={{
-              width: "100%",
-              background: "transparent",
-              border: "none",
-              outline: "none",
-              textAlign: "center",
-              fontSize: 30,
-              fontWeight: 500,
-              letterSpacing: "-0.02em",
-              color: "var(--apple-label)",
-              padding: "6px 10px",
-            }}
+            aria-label="Phone number"
           />
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(3, 74px)",
-              gap: "12px 20px",
-              justifyContent: "center",
-            }}
-          >
+          <div className="phone-keypad" role="group" aria-label="Dialpad">
             {KEYPAD_KEYS.map(({ digit, sub }) => (
               <button
                 key={digit}
                 type="button"
+                className="phone-key"
                 onClick={() => setDialInput((prev) => prev + digit)}
-                style={{
-                  width: 74,
-                  height: 74,
-                  borderRadius: "50%",
-                  border: "none",
-                  background: "var(--bg-elevated)",
-                  color: "var(--apple-label)",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  cursor: "pointer",
-                  fontFamily: "inherit",
-                  boxShadow: "inset 0 0 0 0.5px var(--apple-sep)",
-                  transition: "background 0.12s ease, transform 0.08s ease",
-                }}
               >
-                <span className="tabular" style={{ fontSize: 26, fontWeight: 500, lineHeight: 1.05 }}>
-                  {digit}
-                </span>
-                <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: "0.08em", color: "var(--apple-label-2)", marginTop: 2 }}>
-                  {sub}
-                </span>
+                <span className="tabular phone-key-digit">{digit}</span>
+                <span className="phone-key-sub">{sub}</span>
               </button>
             ))}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 14, width: "100%", maxWidth: 280 }}>
-            <div style={{ width: 44 }} />
+          <div className="phone-dialer-actions">
+            <div />
             <button
               type="button"
               className="btn btn-green btn-lg btn-pill"
-              style={{ flex: 1 }}
+              style={{ width: "100%", justifyContent: "center" }}
               disabled={!dialInput.trim()}
               onClick={() => onCallAction({ type: "dial", number: dialInput.trim() })}
             >
-              <Phone size={17} /> Call via Phone SIM
+              <Phone size={16} /> Call
             </button>
             <button
               type="button"
               className="btn"
-              style={{ width: 44, height: 44, padding: 0, borderRadius: "50%" }}
+              style={{ width: 44, height: 44, padding: 0, borderRadius: "50%", justifyContent: "center" }}
+              disabled={!dialInput}
               onClick={() => setDialInput((prev) => prev.slice(0, -1))}
               title="Backspace"
               aria-label="Backspace"
             >
-              <Delete size={18} />
+              <Delete size={17} />
             </button>
           </div>
         </div>
 
         {/* Readable Contacts List */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", maxHeight: 530 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-            <span style={{ fontWeight: 600, fontSize: 18 }}>Contacts ({contacts.length})</span>
+        <div className="card phone-contacts-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <span style={{ fontWeight: 600, fontSize: 17 }}>Contacts ({contacts.length})</span>
             <button type="button" className="btn" onClick={onRefreshContacts}>
               <RefreshCw size={14} /> Sync
             </button>
           </div>
           <div style={{ position: "relative", marginBottom: 12 }}>
-            <Search size={16} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
+            <Search size={15} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
             <input
               className="input input-search"
               placeholder="Search contacts…"

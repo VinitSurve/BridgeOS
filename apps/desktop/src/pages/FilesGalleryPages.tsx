@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowUpDown,
   ChevronLeft,
@@ -38,6 +38,9 @@ interface FilesPageProps {
   currentPath: string;
   entries: FileEntry[];
   transfers: FileTransferState[];
+  thumbnails?: Record<string, string>;
+  onRequestThumbnail?: (entry: FileEntry) => void;
+  onPreview?: (entry: FileEntry) => void;
   onNavigate: (path: string) => void;
   onSearch: (query: string) => void;
   onUploadPick: () => void;
@@ -60,6 +63,9 @@ export function FilesPage({
   currentPath,
   entries,
   transfers,
+  thumbnails = {},
+  onRequestThumbnail,
+  onPreview,
   onNavigate,
   onUploadPick,
   onDownload,
@@ -69,7 +75,7 @@ export function FilesPage({
   onTransferAction,
 }: FilesPageProps) {
   const [filterText, setFilterText] = useState("");
-  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
+  const [viewMode, setViewMode] = useState<"list" | "grid">("grid");
   const [sortBy, setSortBy] = useState<"name" | "modified" | "size">("name");
   const [sortAsc, setSortAsc] = useState(true);
   const [newFolderName, setNewFolderName] = useState("");
@@ -80,6 +86,33 @@ export function FilesPage({
   const [contextMenu, setContextMenu] = useState<{ entry: FileEntry; x: number; y: number } | null>(
     null,
   );
+
+  useEffect(() => {
+    if (!connected || !onPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === " " && selectedId) {
+        const entry = entries.find((item) => item.id === selectedId);
+        if (entry && !entry.isDirectory) {
+          e.preventDefault();
+          onPreview(entry);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [connected, entries, onPreview, selectedId]);
+
+  useEffect(() => {
+    if (!connected || !onRequestThumbnail) return;
+    const thumbExts = new Set(["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "mp4", "mov", "mkv", "webm", "pdf"]);
+    const candidates = entries
+      .filter((e) => !e.isDirectory && !thumbnails[e.path])
+      .filter((e) => thumbExts.has((e.name.split(".").pop() || "").toLowerCase()))
+      .slice(0, 24);
+    candidates.forEach((e) => onRequestThumbnail(e));
+  }, [connected, entries, onRequestThumbnail, thumbnails]);
 
   if (!connected) {
     return (

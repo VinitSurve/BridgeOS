@@ -324,4 +324,194 @@ class StorageMediaProvider(private val context: Context) {
             null
         }
     }
+
+    fun generateFileThumbnail(relativePath: String): Pair<String, String>? {
+        val file = resolveSafeFile(relativePath) ?: return null
+        if (!file.exists() || !file.isFile) return null
+        val ext = file.extension.lowercase()
+        val cacheDir = File(context.cacheDir, "bridgeos_thumbs").apply { mkdirs() }
+        val cacheKey = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        val keyHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(cacheKey.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val cached = File(cacheDir, "$keyHash.jpg")
+        if (cached.exists() && cached.length() > 0) {
+            return Pair(Base64.encodeToString(cached.readBytes(), Base64.NO_WRAP), "image/jpeg")
+        }
+
+        val bmp: Bitmap? = try {
+            when (ext) {
+                "jpg", "jpeg", "png", "webp", "gif", "heic", "heif" -> {
+                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                    val maxDim = maxOf(opts.outWidth, opts.outHeight).coerceAtLeast(1)
+                    val sample = (maxDim / 240).coerceAtLeast(1)
+                    val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+                }
+                "mp4", "mov", "mkv", "webm", "3gp", "m4v" -> {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: retriever.frameAtTime
+                    } finally {
+                        retriever.release()
+                    }
+                }
+                "pdf" -> {
+                    val pfd = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = android.graphics.pdf.PdfRenderer(pfd)
+                    try {
+                        if (renderer.pageCount > 0) {
+                            val page = renderer.openPage(0)
+                            val w = 240
+                            val h = (240f * page.height / page.width.coerceAtLeast(1)).toInt().coerceIn(120, 360)
+                            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            out.eraseColor(android.graphics.Color.WHITE)
+                            page.render(out, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            page.close()
+                            out
+                        } else null
+                    } finally {
+                        renderer.close()
+                        pfd.close()
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val nonNullBmp = bmp ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            nonNullBmp.compress(Bitmap.CompressFormat.JPEG, 72, out)
+            val bytes = out.toByteArray()
+            cached.writeBytes(bytes)
+            Pair(Base64.encodeToString(bytes, Base64.NO_WRAP), "image/jpeg")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun loadFilePreview(relativePath: String): JSONObject {
+        val file = resolveSafeFile(relativePath)
+            ?: return JSONObject().put("ok", false).put("error", "Invalid path")
+        if (!file.exists() || !file.isFile) {
+            return JSONObject().put("ok", false).put("error", "File not found")
+        }
+        val ext = file.extension.lowercase()
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
+        val res = JSONObject()
+            .put("ok", true)
+            .put("path", relativePath)
+            .put("name", file.name)
+            .put("ext", ext)
+            .put("mimeType", mime)
+            .put("sizeBytes", file.length())
+            .put("modifiedAt", file.lastModified())
+
+        return try {
+            when {
+                ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "svg") -> {
+                    val maxBytes = 2 * 1024 * 1024L
+                    if (file.length() <= maxBytes) {
+                        res.put("kind", "image")
+                        res.put("dataB64", Base64.encodeToString(file.readBytes(), Base64.NO_WRAP))
+                    } else {
+                        val thumb = generateFileThumbnail(relativePath)
+                        res.put("kind", "image")
+                        res.put("dataB64", thumb?.first ?: "")
+                        res.put("truncated", true)
+                    }
+                }
+                ext == "pdf" -> {
+                    if (file.length() <= 8 * 1024 * 1024L) {
+                        res.put("kind", "pdf")
+                        res.put("dataB64", Base64.encodeToString(file.readBytes(), Base64.NO_WRAP))
+                    } else {
+                        res.put("kind", "unsupported")
+                        res.put("reason", "PDF exceeds 8 MB inline preview limit; use Download.")
+                    }
+                }
+                ext in setOf(
+                    "txt", "md", "markdown", "csv", "json", "xml", "yaml", "yml",
+                    "ts", "tsx", "js", "jsx", "kt", "java", "rs", "py", "sh", "css", "html", "log"
+                ) -> {
+                    val maxText = 512 * 1024
+                    val toRead = minOf(maxText.toLong(), file.length()).toInt()
+                    val bytes = ByteArray(toRead)
+                    file.inputStream().use { it.read(bytes) }
+                    res.put("kind", "text")
+                    res.put("text", String(bytes, Charsets.UTF_8))
+                    res.put("truncated", file.length() > maxText)
+                }
+                ext == "zip" -> {
+                    val entries = org.json.JSONArray()
+                    java.util.zip.ZipInputStream(java.io.BufferedInputStream(file.inputStream())).use { zis ->
+                        var entry = zis.nextEntry
+                        var count = 0
+                        while (entry != null && count < 200) {
+                            entries.put(
+                                JSONObject()
+                                    .put("name", entry.name)
+                                    .put("size", entry.size)
+                                    .put("isDirectory", entry.isDirectory)
+                            )
+                            count++
+                            entry = zis.nextEntry
+                        }
+                    }
+                    res.put("kind", "archive")
+                    res.put("entries", entries)
+                }
+                ext in setOf("mp4", "mov", "mkv", "webm", "3gp", "m4v") -> {
+                    res.put("kind", "video")
+                }
+                ext in setOf("mp3", "wav", "m4a", "aac", "ogg", "flac") -> {
+                    res.put("kind", "audio")
+                }
+                else -> {
+                    res.put("kind", "unsupported")
+                }
+            }
+            res
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Preview failed")
+        }
+    }
+
+    fun readFileStreamChunk(relativePath: String, offset: Long, length: Int): JSONObject {
+        val file = resolveSafeFile(relativePath)
+            ?: return JSONObject().put("ok", false).put("error", "Invalid path")
+        if (!file.exists() || !file.isFile) {
+            return JSONObject().put("ok", false).put("error", "File not found")
+        }
+        val total = file.length()
+        val safeOffset = offset.coerceIn(0L, total)
+        val safeLen = length.coerceIn(1, 256 * 1024)
+        val toRead = minOf(safeLen.toLong(), total - safeOffset).toInt()
+        val buf = ByteArray(toRead)
+        if (toRead > 0) {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(safeOffset)
+                raf.readFully(buf)
+            }
+        }
+        val ext = file.extension.lowercase()
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
+        return JSONObject()
+            .put("ok", true)
+            .put("path", relativePath)
+            .put("offset", safeOffset)
+            .put("length", toRead)
+            .put("totalBytes", total)
+            .put("mimeType", mime)
+            .put("eof", safeOffset + toRead >= total)
+            .put("dataB64", Base64.encodeToString(buf, Base64.NO_WRAP))
+    }
 }
