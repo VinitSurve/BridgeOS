@@ -149,11 +149,30 @@ public final class BridgeCallAudioHelper {
         return new Frame(type, seq, tsMs, payload);
     }
 
-    private static void offerBounded(ArrayBlockingQueue<Frame> q, Frame f, AtomicLong dropped) {
+    private static String routedStr(android.media.AudioDeviceInfo d) {
+        return d == null ? "null" : (d.getType() + ":" + d.getProductName());
+    }
+
+    private static String modeName(int mode) {
+        switch (mode) {
+            case AudioManager.MODE_NORMAL: return "MODE_NORMAL(0)";
+            case AudioManager.MODE_RINGTONE: return "MODE_RINGTONE(1)";
+            case AudioManager.MODE_IN_CALL: return "MODE_IN_CALL(2)";
+            case AudioManager.MODE_IN_COMMUNICATION: return "MODE_IN_COMMUNICATION(3)";
+            default: return "MODE(" + mode + ")";
+        }
+    }
+
+    private static void offerBounded(ArrayBlockingQueue<Frame> q, Frame f, AtomicLong dropped, AtomicLong peakDepth) {
         if (!q.offer(f)) {
             q.poll(); // drop oldest to prevent unbounded latency
             dropped.incrementAndGet();
             q.offer(f);
+        }
+        long sz = q.size();
+        long prev;
+        while (sz > (prev = peakDepth.get())) {
+            if (peakDepth.compareAndSet(prev, sz)) break;
         }
     }
 
@@ -328,15 +347,22 @@ public final class BridgeCallAudioHelper {
         AudioRecord rec = null;
         AudioTrack trk = null;
         AtomicBoolean running = new AtomicBoolean(true);
+        AtomicLong dlReads = new AtomicLong(0);
+        AtomicLong dlErrs = new AtomicLong(0);
         AtomicLong dlDropped = new AtomicLong(0);
         AtomicLong ulDropped = new AtomicLong(0);
+        AtomicLong ulQueuePeak = new AtomicLong(0);
         AtomicLong ulWrites = new AtomicLong(0);
         AtomicLong ulWriteErrs = new AtomicLong(0);
         AtomicLong seqGaps = new AtomicLong(0);
         ArrayBlockingQueue<Frame> ulQueue = new ArrayBlockingQueue<>(MAX_QUEUE_FRAMES);
+        String[] reason = {"normal_exit"};
+        int dlSeq = 0;
         try {
-            if (am.getMode() != AudioManager.MODE_IN_CALL) {
-                System.err.println("[BRCA:CALL] No active MODE_IN_CALL (mode=" + am.getMode() + "), closing cleanly.");
+            int lastMode = am.getMode();
+            if (lastMode != AudioManager.MODE_IN_CALL) {
+                reason[0] = "no_active_call";
+                System.err.println("[BRCA:CALL] No active MODE_IN_CALL (mode=" + modeName(lastMode) + "), closing cleanly.");
                 writeFrame(out, TYPE_CLOSE, 0, System.currentTimeMillis(), null, 0);
                 return;
             }
@@ -356,15 +382,16 @@ public final class BridgeCallAudioHelper {
                 new Class<?>[]{AudioFormat.class}, new Object[]{fmtIn});
             rec.startRecording();
             if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                reason[0] = "dl_start_failed";
                 throw new IllegalStateException("Downlink AudioRecord failed to start");
             }
-            System.err.println("[BRCA:CALL] DL_OK session=" + rec.getAudioSessionId());
+            System.err.println("[BRCA:CALL] DL_OK session=" + rec.getAudioSessionId() + " routed=" + routedStr(rec.getRoutedDevice()));
 
             if (allowUplink) {
                 trk = (AudioTrack) invoke(am, "getCallUplinkInjectionAudioTrack",
                     new Class<?>[]{AudioFormat.class}, new Object[]{fmtOut});
                 trk.play();
-                System.err.println("[BRCA:CALL] UL_OK session=" + trk.getAudioSessionId());
+                System.err.println("[BRCA:CALL] UL_OK session=" + trk.getAudioSessionId() + " routed=" + routedStr(trk.getRoutedDevice()));
                 final AudioTrack activeTrk = trk;
                 Thread ulWriter = new Thread(() -> {
                     while (running.get()) {
@@ -389,6 +416,7 @@ public final class BridgeCallAudioHelper {
                     while (running.get()) {
                         Frame f = readFrame(in);
                         if (f.type == TYPE_CLOSE) {
+                            reason[0] = "client_close";
                             running.set(false);
                             break;
                         }
@@ -399,10 +427,11 @@ public final class BridgeCallAudioHelper {
                         if (f.type == TYPE_AUDIO_UL && allowUplink) {
                             if (expectedSeq >= 0 && f.seq != expectedSeq) seqGaps.incrementAndGet();
                             expectedSeq = f.seq + 1;
-                            offerBounded(ulQueue, f, ulDropped);
+                            offerBounded(ulQueue, f, ulDropped, ulQueuePeak);
                         }
                     }
                 } catch (IOException ignored) {
+                    if (running.get()) reason[0] = "client_disconnect";
                     running.set(false);
                 }
             }, "brca-rx");
@@ -410,34 +439,47 @@ public final class BridgeCallAudioHelper {
             rxThread.start();
 
             byte[] dlBuf = new byte[CHUNK_BYTES];
-            int dlSeq = 0;
             int callEndTicks = 0;
             while (running.get()) {
                 int n = rec.read(dlBuf, 0, dlBuf.length);
                 if (n > 0) {
+                    dlReads.incrementAndGet();
                     try {
                         writeFrame(out, TYPE_AUDIO_DL, dlSeq++, System.currentTimeMillis(), dlBuf, n);
                     } catch (IOException e) {
                         dlDropped.incrementAndGet();
+                        reason[0] = "dl_transport_io_error";
                         break;
                     }
                 } else if (n < 0) {
+                    dlErrs.incrementAndGet();
+                    reason[0] = "dl_read_error_" + n;
                     System.err.println("[BRCA:CALL] DL readError=" + n);
                     break;
                 }
-                if (am.getMode() != AudioManager.MODE_IN_CALL) {
-                    if (++callEndTicks > 25) break;
+                int nowMode = am.getMode();
+                if (nowMode != lastMode) {
+                    System.err.println("[BRCA:CALL] mode transition: " + modeName(lastMode) + " -> " + modeName(nowMode));
+                    lastMode = nowMode;
+                }
+                if (nowMode != AudioManager.MODE_IN_CALL) {
+                    if (++callEndTicks > 25) {
+                        reason[0] = "mode_left_in_call";
+                        break;
+                    }
                 } else {
                     callEndTicks = 0;
                 }
             }
-            System.err.printf("[BRCA:CALL] DONE dlSent=%d dlDrop=%d ulWrites=%d ulErrs=%d ulDrop=%d seqGaps=%d underruns=%d%n",
-                dlSeq, dlDropped.get(), ulWrites.get(), ulWriteErrs.get(), ulDropped.get(),
-                seqGaps.get(), trk != null ? trk.getUnderrunCount() : 0);
         } catch (Throwable t) {
+            reason[0] = "exception_" + t.getClass().getSimpleName();
             System.err.println("[BRCA:CALL] ERROR: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
             running.set(false);
+            System.err.printf("[BRCA:CALL] DONE dlReads=%d dlSent=%d dlErrs=%d dlDrop=%d ulWrites=%d ulErrs=%d ulDrop=%d ulQueuePeak=%d seqGaps=%d underruns=%d reason=%s%n",
+                dlReads.get(), dlSeq, dlErrs.get(), dlDropped.get(),
+                ulWrites.get(), ulWriteErrs.get(), ulDropped.get(), ulQueuePeak.get(),
+                seqGaps.get(), trk != null ? trk.getUnderrunCount() : 0, reason[0]);
             if (rec != null) {
                 try { rec.stop(); } catch (Throwable ignored) {}
                 try { rec.release(); } catch (Throwable ignored) {}
