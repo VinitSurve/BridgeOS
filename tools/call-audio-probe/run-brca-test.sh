@@ -86,7 +86,8 @@ case "$MODE" in
       sleep 0.25
     done
     printf "%s\n" "$TOKEN" | "$MAC_BIN" --phase-c --port "$PORT" --duration 0
-    wait "$HELPER_PID" || true
+    kill "$HELPER_PID" >/dev/null 2>&1 || true
+    wait "$HELPER_PID" >/dev/null 2>&1 || true
     grep -E "\[BRCA" "$HELPER_LOG" || true
     ;;
   --live-duplex)
