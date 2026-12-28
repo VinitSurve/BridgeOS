@@ -74,6 +74,14 @@ VOICE_CALL=OK(state=1)
 - **Mac-Side Bridge Prepared (NOT run automatically):** `tools/call-audio-probe/mac_pcm_bridge.swift` compiled to `tools/call-audio-probe/build_mac/mac_pcm_bridge` (`64 KB`, `AVAudioEngine` + `AVAudioConverter` -> `16 kHz mono s16le` stdout, stdin -> Mac speakers/headphones, zero disk recording).
 - **Remaining Uplink Work Classification:** **Both** — (1) **transport integration** (piping live Mac mic PCM ↔ Android `uid=2000` helper over authenticated local/remote link instead of a raw CLI pipe), and (2) **unverified HAL audio routing** (even though `getCallUplinkInjectionAudioTrack()` initialized with `routed=18:22011119TI`, actual audibility to the far-end caller on Redmi's MediaTek Helio G88 HAL is **not yet proven** until the user authorizes a live `--uplink-live` test).
 
+### Authenticated Framed USB Transport Milestone (`BRCA v1`, `2026-12-28`)
+- **Files:** `tools/call-audio-probe/BridgeCallAudioHelper.java`, `tools/call-audio-probe/mac_brca_client.swift`, `tools/call-audio-probe/run-brca-test.sh`.
+- **Protocol:** Fixed 20-byte big-endian header (`magic="BRCA"`, `ver=1`, `type`, `len<=640`, `seq u32`, `tsMs u64`), ephemeral 256-bit token passed once on stdin (never in process args), mutual HMAC-SHA256 challenge-response, bounded 4-frame (`80 ms`) drop-oldest queues, `AudioTrack.WRITE_NON_BLOCKING`, zero disk persistence, zero arbitrary shell execution.
+- **Independent Mac Mic/Speaker Self-Test (`--self-test`):** `PASSED` — `inFmt=48000.0Hz/1ch mic16kFrames=31834 maxPeak=115 speakerPath=OK`.
+- **USB Synthetic Framed Transport Test (`--synthetic-test 28199`, no cellular call):** `PASSED` — `AUTH_OK`, `sent=100 echoed=100 seqOrDataMismatch=0 pingRttMs=8 maxFrameRttMs=20`.
+- **Consent Gate (`--live-duplex` without `--confirm-uplink`):** `REFUSED` cleanly with exit code `4` (zero audio transmitted).
+- **Live SIM Uplink & Full-Duplex:** Still **`NOT RUN`** — requires explicit user confirmation during a real consenting call.
+
 ### Passive Live Call Probe Timeout Log (`task-3515`)
 ```
 [POC] uid=2000 sdk=33 waiting for MODE_IN_CALL (up to 60s)...
