@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BRIDGE_SETTINGS,
@@ -334,5 +336,24 @@ describe("@bridgeos/desktop", () => {
     }
     expect(assembled).toBe(large);
     expect(buckets.size).toBe(0);
+  });
+
+  it("keeps Remote Cloud and connection cards stacked cleanly without device-name overlap", () => {
+    const homeTsx = readFileSync(resolve(__dirname, "../src/pages/HomePage.tsx"), "utf8");
+    const appCss = readFileSync(resolve(__dirname, "../src/styles/app.css"), "utf8");
+    const infoPlist = readFileSync(resolve(__dirname, "../src-tauri/Info.plist"), "utf8");
+
+    expect(homeTsx).toContain("connection-grid");
+    expect(homeTsx).toContain("connection-card");
+    expect(homeTsx).toContain("connection-device-box");
+    expect(homeTsx).toContain("connection-device-name");
+    expect(homeTsx).toContain("Connect Remote");
+
+    expect(appCss).toContain(".connection-grid");
+    expect(appCss).toContain(".connection-card");
+    expect(appCss).toContain("overflow-wrap: anywhere");
+    expect(appCss).toContain("@media (max-width: 1060px)");
+
+    expect(infoPlist).toContain("NSBluetoothAlwaysUsageDescription");
   });
 });

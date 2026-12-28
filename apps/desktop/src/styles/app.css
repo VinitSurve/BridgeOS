@@ -297,6 +297,51 @@ textarea {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-gap);
+  align-items: stretch;
+}
+
+.connection-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-gap);
+  align-items: stretch;
+}
+
+.connection-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100%;
+  min-width: 0;
+}
+
+.connection-device-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  margin-top: auto;
+  min-width: 0;
+}
+
+.connection-device-meta {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.connection-device-name {
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--apple-label);
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .grid-4 {
@@ -702,6 +747,9 @@ input[type="checkbox"].apple-switch:checked::after {
   }
   .grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .connection-grid {
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
   }
   .grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));

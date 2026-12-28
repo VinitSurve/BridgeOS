@@ -342,46 +342,46 @@ export function HomePage({
           title="Connection Options"
           subtitle="Connect over cable, local Wi-Fi, or across different networks"
         />
-        <div className="grid-3">
-          {/* USB */}
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div className="connection-grid">
+          {/* USB Cable */}
+          <div className="card connection-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <span className="apple-icon-badge" style={{ background: "var(--apple-blue)" }}>
                 <Usb size={18} />
               </span>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 16 }}>USB Cable</div>
                 <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Fastest · Direct link</div>
               </div>
             </div>
             {adbDevices.length === 0 ? (
-              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)", lineHeight: 1.45 }}>
+              <div
+                style={{
+                  fontSize: 14.5,
+                  color: "var(--apple-label-2)",
+                  lineHeight: 1.45,
+                  padding: "14px 16px",
+                  borderRadius: 12,
+                  background: "var(--bg-elevated)",
+                  marginTop: "auto",
+                }}
+              >
                 Plug in your phone with a USB cable to connect automatically.
               </div>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: "auto" }}>
                 {adbDevices.map((d) => (
-                  <div
-                    key={d.serial}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      background: "var(--bg-elevated)",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 14.5 }}>{d.model ?? "Android Device"}</div>
-                      <div style={{ fontSize: 13, color: "var(--apple-label-2)" }}>
+                  <div key={d.serial} className="connection-device-box" style={{ marginTop: 0 }}>
+                    <div className="connection-device-meta">
+                      <span className="connection-device-name">{d.model ?? "Android Device"}</span>
+                      <span className={`pill ${d.state === "device" ? "ok" : "warn"}`}>
                         {d.state === "device" ? "Ready" : d.state}
-                      </div>
+                      </span>
                     </div>
                     <button
                       type="button"
                       className="btn btn-primary"
+                      style={{ width: "100%" }}
                       disabled={d.state !== "device"}
                       onClick={() => onConnectUsb(d.serial)}
                     >
@@ -394,38 +394,28 @@ export function HomePage({
           </div>
 
           {/* Local Wi-Fi */}
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="card connection-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <span className="apple-icon-badge" style={{ background: "var(--apple-green)" }}>
                 <Wifi size={18} />
               </span>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 16 }}>Local Wi-Fi</div>
                 <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Same network discovery</div>
               </div>
             </div>
             {lanDevices.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {lanDevices.map((d) => (
-                  <div
-                    key={d.deviceId}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      background: "var(--bg-elevated)",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 14.5 }}>{d.deviceName}</div>
-                      <div style={{ fontSize: 13, color: "var(--apple-label-2)" }}>{d.host}</div>
+                  <div key={d.deviceId} className="connection-device-box" style={{ marginTop: 0 }}>
+                    <div className="connection-device-meta">
+                      <span className="connection-device-name">{d.deviceName}</span>
+                      <span className="pill ok">{d.host}</span>
                     </div>
                     <button
                       type="button"
                       className="btn btn-primary"
+                      style={{ width: "100%" }}
                       onClick={() => onConnectLan(d.host, d.port)}
                     >
                       Connect LAN
@@ -434,63 +424,79 @@ export function HomePage({
                 ))}
               </div>
             )}
-            <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
-              <input
-                className="input"
-                placeholder="Phone IP address"
-                value={manualHost}
-                onChange={(e) => setManualHost(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn"
-                disabled={!manualHost.trim()}
-                onClick={() => onConnectLan(manualHost.trim(), Number(manualPort) || 28183)}
-              >
-                Join
-              </button>
+            <div
+              className="connection-device-box"
+              style={{ gap: 10 }}
+            >
+              <div style={{ fontSize: 13.5, color: "var(--apple-label-2)", fontWeight: 500 }}>
+                Join by Phone IP
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="input"
+                  placeholder="Phone IP address"
+                  value={manualHost}
+                  onChange={(e) => setManualHost(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!manualHost.trim()}
+                  onClick={() => onConnectLan(manualHost.trim(), Number(manualPort) || 28183)}
+                >
+                  Join
+                </button>
+              </div>
             </div>
           </div>
 
           {/* Remote Cloud */}
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="card connection-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <span className="apple-icon-badge" style={{ background: "var(--apple-indigo)" }}>
                 <Globe size={18} />
               </span>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 16 }}>Remote Cloud</div>
                 <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Mobile data & off-network</div>
               </div>
             </div>
             {!signalingUrl ? (
-              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>
+              <div
+                style={{
+                  fontSize: 14.5,
+                  color: "var(--apple-label-2)",
+                  padding: "14px 16px",
+                  borderRadius: 12,
+                  background: "var(--bg-elevated)",
+                  marginTop: "auto",
+                }}
+              >
                 Configure remote signaling in Settings to connect off-network.
               </div>
             ) : pairedDevices.filter((p) => !p.revoked).length === 0 ? (
-              <div style={{ fontSize: 14.5, color: "var(--apple-label-2)" }}>
+              <div
+                style={{
+                  fontSize: 14.5,
+                  color: "var(--apple-label-2)",
+                  padding: "14px 16px",
+                  borderRadius: 12,
+                  background: "var(--bg-elevated)",
+                  marginTop: "auto",
+                }}
+              >
                 Pair your phone once to enable remote access across networks.
               </div>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: "auto" }}>
                 {pairedDevices
                   .filter((p) => !p.revoked)
                   .map((p) => {
                     const online = Boolean(remotePeerOnline[p.deviceId]);
                     return (
-                      <div
-                        key={p.deviceId}
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 10,
-                          padding: "12px 14px",
-                          borderRadius: 10,
-                          background: "var(--bg-elevated)",
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span style={{ fontWeight: 600, fontSize: 14.5 }}>{p.deviceName}</span>
+                      <div key={p.deviceId} className="connection-device-box" style={{ marginTop: 0 }}>
+                        <div className="connection-device-meta">
+                          <span className="connection-device-name">{p.deviceName}</span>
                           <span className={`pill ${online ? "ok" : ""}`}>
                             {online ? "Available Remotely" : "Waiting on Phone"}
                           </span>
