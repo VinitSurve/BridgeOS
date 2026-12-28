@@ -58,6 +58,8 @@ export const MessageTypeSchema = z.enum([
   "files.preview_res",
   "files.stream_req",
   "files.stream_res",
+  "files.stream_token_req",
+  "files.stream_token_res",
   "files.transfer_init",
   "files.transfer_ack",
   "files.transfer_chunk",

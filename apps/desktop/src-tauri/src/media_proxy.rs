@@ -1,9 +1,11 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
@@ -11,10 +13,32 @@ use uuid::Uuid;
 const MAX_CHUNK_BYTES: usize = 262_144;
 
 #[derive(Clone)]
+pub struct SessionCounters {
+    pub bytes_sent: Arc<AtomicU64>,
+    pub requests: Arc<AtomicU64>,
+    pub ttfb_ms: Arc<AtomicU64>,
+    pub started_at: Instant,
+}
+
+impl SessionCounters {
+    fn new() -> Self {
+        Self {
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            requests: Arc::new(AtomicU64::new(0)),
+            ttfb_ms: Arc::new(AtomicU64::new(0)),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct StreamSession {
     pub path: String,
     pub mime_type: String,
     pub total_bytes: u64,
+    pub direct_addr: Option<String>,
+    pub direct_token: Option<String>,
+    pub counters: SessionCounters,
 }
 
 pub struct ChunkReply {
@@ -67,6 +91,16 @@ pub struct MediaProxyOpenResult {
     pub url: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProxyStatsResult {
+    pub bytes_received: u64,
+    pub requests: u64,
+    pub ttfb_ms: u64,
+    pub rate_bps: u64,
+    pub direct: bool,
+}
+
 async fn ensure_server_started(app: &AppHandle, state: &MediaProxyState) -> Result<(u16, String), String> {
     let mut guard = state.inner.lock().await;
     if let Some(port) = guard.port {
@@ -89,6 +123,7 @@ async fn ensure_server_started(app: &AppHandle, state: &MediaProxyState) -> Resu
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
                     let app_h = app_clone.clone();
                     let st_h = state_clone.clone();
                     tauri::async_runtime::spawn(async move {
@@ -138,6 +173,81 @@ async fn fetch_chunk(
             Err("Timed out waiting for Android stream chunk (12s)".to_string())
         }
     }
+}
+
+async fn pipe_direct_http(
+    addr: &str,
+    token: &str,
+    method: &str,
+    range_header: Option<&str>,
+    client_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    counters: &SessionCounters,
+) -> Result<(), String> {
+    let req_start = Instant::now();
+    let upstream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| format!("Connect timeout to {addr}"))?
+    .map_err(|e| format!("Connect failed to {addr}: {e}"))?;
+    let _ = upstream.set_nodelay(true);
+
+    let (up_reader, mut up_writer) = upstream.into_split();
+    let mut req = format!(
+        "{} /stream HTTP/1.1\r\nHost: {}\r\nX-Bridge-Token: {}\r\nConnection: close\r\n",
+        method, addr, token
+    );
+    if let Some(rh) = range_header {
+        req.push_str(&format!("Range: {}\r\n", rh));
+    }
+    req.push_str("\r\n");
+    up_writer
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("Upstream write failed: {e}"))?;
+
+    let mut reader = BufReader::new(up_reader);
+    let mut hdr_buf = Vec::with_capacity(1024);
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("Upstream closed before headers".to_string());
+        }
+        hdr_buf.extend_from_slice(line.as_bytes());
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+
+    client_writer
+        .write_all(&hdr_buf)
+        .await
+        .map_err(|e| format!("Client write failed: {e}"))?;
+
+    if method == "HEAD" {
+        return Ok(());
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut first = true;
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if first {
+            first = false;
+            let ttfb = req_start.elapsed().as_millis() as u64;
+            let _ = counters.ttfb_ms.compare_exchange(0, ttfb.max(1), Ordering::Relaxed, Ordering::Relaxed);
+        }
+        counters.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+        if client_writer.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn handle_http_conn(
@@ -196,6 +306,28 @@ async fn handle_http_conn(
         return Ok(());
     };
 
+    sess.counters.requests.fetch_add(1, Ordering::Relaxed);
+
+    // Direct zero-Base64 binary HTTP Range passthrough for Wi-Fi LAN & USB
+    if let (Some(addr), Some(d_token)) = (&sess.direct_addr, &sess.direct_token) {
+        if let Err(err) = pipe_direct_http(
+            addr,
+            d_token,
+            method,
+            range_header.as_deref(),
+            &mut writer,
+            &sess.counters,
+        )
+        .await
+        {
+            eprintln!("[MEDIA_PROXY] direct passthrough error addr={} err={}", addr, err);
+            let _ = writer
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+        return Ok(());
+    }
+
     let total = sess.total_bytes;
     if method == "HEAD" {
         let hdr = format!(
@@ -237,7 +369,6 @@ async fn handle_http_conn(
 
     if let Some(end) = req_end {
         let len = (end - start + 1) as usize;
-        eprintln!("[MEDIA_PROXY] range sid={} path={} bytes={}-{} ({})", sid, sess.path, start, end, len);
         match fetch_chunk(&app, &state, sid, &sess.path, start, len).await {
             Ok(reply) if reply.ok => {
                 let actual_total = if reply.total_bytes > 0 { reply.total_bytes } else { total };
@@ -248,7 +379,7 @@ async fn handle_http_conn(
                 } else {
                     &reply.mime_type
                 };
-                eprintln!("[MEDIA_PROXY] reply 206 sid={} bytes={}-{}/{} mime={}", sid, start, actual_end, actual_total, mime);
+                sess.counters.bytes_sent.fetch_add(actual_len as u64, Ordering::Relaxed);
                 let hdr = format!(
                     "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                     start, actual_end, actual_total, actual_len, mime
@@ -275,7 +406,6 @@ async fn handle_http_conn(
             }
         }
     } else {
-        // Non-ranged GET: stream chunk-by-chunk up to total
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             sess.mime_type, total
@@ -295,6 +425,7 @@ async fn handle_http_conn(
             match fetch_chunk(&app, &state, sid, &sess.path, offset, len).await {
                 Ok(reply) if reply.ok && !reply.data.is_empty() => {
                     offset += reply.data.len() as u64;
+                    sess.counters.bytes_sent.fetch_add(reply.data.len() as u64, Ordering::Relaxed);
                     if writer.write_all(&reply.data).await.is_err() {
                         break;
                     }
@@ -313,6 +444,8 @@ pub async fn media_proxy_open(
     path: String,
     mime_type: String,
     total_bytes: u64,
+    direct_addr: Option<String>,
+    direct_token: Option<String>,
 ) -> Result<MediaProxyOpenResult, String> {
     let (port, token) = ensure_server_started(&app, &state).await?;
     let session_id = Uuid::new_v4().to_string();
@@ -324,11 +457,38 @@ pub async fn media_proxy_open(
                 path,
                 mime_type,
                 total_bytes,
+                direct_addr,
+                direct_token,
+                counters: SessionCounters::new(),
             },
         );
     }
     let url = format!("http://127.0.0.1:{}/stream/{}?token={}", port, session_id, token);
     Ok(MediaProxyOpenResult { session_id, url })
+}
+
+#[tauri::command]
+pub async fn media_proxy_stats(
+    state: State<'_, MediaProxyState>,
+    session_id: String,
+) -> Result<MediaProxyStatsResult, String> {
+    let guard = state.inner.lock().await;
+    let sess = guard
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| "Session not found".to_string())?;
+    let bytes = sess.counters.bytes_sent.load(Ordering::Relaxed);
+    let requests = sess.counters.requests.load(Ordering::Relaxed);
+    let ttfb_ms = sess.counters.ttfb_ms.load(Ordering::Relaxed);
+    let elapsed_ms = sess.counters.started_at.elapsed().as_millis().max(100) as u64;
+    let rate_bps = (bytes * 1000) / elapsed_ms;
+    Ok(MediaProxyStatsResult {
+        bytes_received: bytes,
+        requests,
+        ttfb_ms,
+        rate_bps,
+        direct: sess.direct_addr.is_some(),
+    })
 }
 
 #[tauri::command]

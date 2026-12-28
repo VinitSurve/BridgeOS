@@ -175,6 +175,8 @@ export function App() {
   const authStateRef = useRef<SessionAuthState>("unauthenticated");
   const transportModeRef = useRef<TransportMode>("disconnected");
   const adbDevicesRef = useRef<AdbDeviceInfo[]>([]);
+  const lanDevicesRef = useRef<DiscoveredLanDevice[]>([]);
+  const telemetryRef = useRef<DeviceTelemetry | null>(null);
   const scrcpyRunningRef = useRef(false);
   const transferFlagsRef = useRef<Map<string, "active" | "paused" | "cancelled">>(new Map());
   const fileInboundChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -198,6 +200,67 @@ export function App() {
   useEffect(() => {
     authStateRef.current = authState;
   }, [authState]);
+
+  useEffect(() => {
+    lanDevicesRef.current = lanDevices;
+    const first = lanDevices[0];
+    if (first?.host) {
+      try {
+        localStorage.setItem("bridgeos.lastLanEndpoint", JSON.stringify({ host: first.host, port: first.port || 28183 }));
+      } catch {
+        // ignore storage quota
+      }
+      if (
+        (transportModeRef.current === "webrtc_direct" || transportModeRef.current === "webrtc_turn") &&
+        !manualDisconnectRef.current &&
+        !activeStreamSessionRef.current
+      ) {
+        setRemoteConnecting(false);
+        rtcRef.current?.close();
+        lastTargetRef.current = { mode: "lan", host: first.host, port: first.port || 28183 };
+        void desktopApi.connectLanBridge(first.host, first.port || 28183).catch(() => {});
+      }
+    }
+  }, [lanDevices]);
+
+  useEffect(() => {
+    telemetryRef.current = telemetry;
+    if (telemetry?.ipAddress && telemetry.ipAddress !== "0.0.0.0") {
+      try {
+        localStorage.setItem("bridgeos.lastLanEndpoint", JSON.stringify({ host: telemetry.ipAddress, port: 28183 }));
+      } catch {
+        // ignore
+      }
+    }
+  }, [telemetry]);
+
+  useEffect(() => {
+    if (!quickLookStreamUrl || !activeStreamSessionRef.current) return;
+    const t = window.setInterval(() => {
+      const sess = activeStreamSessionRef.current;
+      if (!sess) return;
+      void invoke<{ bytesReceived: number; requests: number; ttfbMs: number; rateBps: number; direct: boolean }>(
+        "media_proxy_stats",
+        { sessionId: sess.sessionId },
+      )
+        .then((st) => {
+          setStreamDiagnostics((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  bytesReceived: st.bytesReceived,
+                  chunkCount: st.requests,
+                  ttfbMs: st.ttfbMs || prev.ttfbMs,
+                  rateBps: st.rateBps,
+                  direct: st.direct,
+                }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    }, 450);
+    return () => window.clearInterval(t);
+  }, [quickLookStreamUrl]);
 
   useEffect(() => {
     transportModeRef.current = transportMode;
@@ -733,14 +796,27 @@ export function App() {
         setQuickLookPreview(res);
         setQuickLookLoading(false);
         if (res.ok && (res.kind === "video" || res.kind === "audio") && res.path) {
-          const totalBytes = res.sizeBytes ?? 0;
-          const mimeType = res.mimeType || (res.kind === "video" ? "video/mp4" : "audio/mpeg");
-          invoke<{ sessionId: string; url: string }>("media_proxy_open", {
-            path: res.path,
-            mimeType,
-            totalBytes,
-          })
-            .then(({ sessionId, url }) => {
+          const mode = transportModeRef.current;
+          if (mode === "lan" || mode === "usb") {
+            setStreamDiagnostics({
+              sessionId: "",
+              state: "Connecting",
+              bytesReceived: 0,
+              totalBytes: res.sizeBytes ?? 0,
+              chunkCount: 0,
+              rateBps: 0,
+              ttfbMs: null,
+              direct: true,
+            });
+            void sendMessage("files.stream_token_req", { path: res.path, reqId: `tok-${Date.now()}` });
+          } else {
+            const totalBytes = res.sizeBytes ?? 0;
+            const mimeType = res.mimeType || (res.kind === "video" ? "video/mp4" : "audio/mpeg");
+            void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+              path: res.path,
+              mimeType,
+              totalBytes,
+            }).then(({ sessionId, url }) => {
               activeStreamSessionRef.current = {
                 sessionId,
                 path: res.path!,
@@ -752,7 +828,7 @@ export function App() {
               };
               setStreamDiagnostics({
                 sessionId,
-                state: "Requesting video",
+                state: "Initial buffering",
                 bytesReceived: 0,
                 totalBytes,
                 chunkCount: 0,
@@ -760,19 +836,89 @@ export function App() {
                 ttfbMs: null,
               });
               setQuickLookStreamUrl(url);
-            })
-            .catch((e: unknown) => {
-              setStreamDiagnostics({
-                sessionId: "",
-                state: "Failed",
-                bytesReceived: 0,
-                totalBytes,
-                chunkCount: 0,
-                rateBps: 0,
-                ttfbMs: null,
-                error: String(e),
-              });
             });
+          }
+        }
+        break;
+      }
+      case "files.stream_token_res": {
+        const ok = Boolean(payload.ok);
+        const path = String(payload.path ?? "");
+        const httpPort = Number(payload.httpPort ?? 28185);
+        const streamToken = String(payload.streamToken ?? "");
+        const totalBytes = Number(payload.totalBytes ?? 0);
+        const mimeType = String(payload.mimeType ?? "video/mp4");
+        let savedLanHost: string | undefined;
+        try {
+          const raw = localStorage.getItem("bridgeos.lastLanEndpoint");
+          if (raw) savedLanHost = (JSON.parse(raw) as { host?: string }).host;
+        } catch {
+          // ignore
+        }
+        const directHost =
+          transportModeRef.current === "usb"
+            ? "127.0.0.1"
+            : lanDevicesRef.current[0]?.host ||
+              (lastTargetRef.current?.mode === "lan" ? lastTargetRef.current.host : undefined) ||
+              telemetryRef.current?.ipAddress ||
+              savedLanHost ||
+              undefined;
+        if (ok && streamToken && directHost) {
+          void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+            path,
+            mimeType,
+            totalBytes,
+            directAddr: `${directHost}:${httpPort}`,
+            directToken: streamToken,
+          }).then(({ sessionId, url }) => {
+            activeStreamSessionRef.current = {
+              sessionId,
+              path,
+              startedAt: performance.now(),
+              firstByteAt: null,
+              bytesReceived: 0,
+              totalBytes,
+              chunkCount: 0,
+            };
+            setStreamDiagnostics({
+              sessionId,
+              state: "Initial buffering",
+              bytesReceived: 0,
+              totalBytes,
+              chunkCount: 0,
+              rateBps: 0,
+              ttfbMs: null,
+              direct: true,
+            });
+            setQuickLookStreamUrl(url);
+          });
+        } else {
+          // Fallback to WebRTC/WS chunked proxy
+          void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+            path,
+            mimeType,
+            totalBytes,
+          }).then(({ sessionId, url }) => {
+            activeStreamSessionRef.current = {
+              sessionId,
+              path,
+              startedAt: performance.now(),
+              firstByteAt: null,
+              bytesReceived: 0,
+              totalBytes,
+              chunkCount: 0,
+            };
+            setStreamDiagnostics({
+              sessionId,
+              state: "Initial buffering",
+              bytesReceived: 0,
+              totalBytes,
+              chunkCount: 0,
+              rateBps: 0,
+              ttfbMs: null,
+            });
+            setQuickLookStreamUrl(url);
+          });
         }
         break;
       }
@@ -804,7 +950,7 @@ export function App() {
               const elapsedSec = Math.max(0.05, (now - sess.startedAt) / 1000);
               setStreamDiagnostics({
                 sessionId: sess.sessionId,
-                state: "Receiving video data",
+                state: "Initial buffering",
                 bytesReceived: sess.bytesReceived,
                 totalBytes: sess.totalBytes,
                 chunkCount: sess.chunkCount,
@@ -1102,34 +1248,46 @@ export function App() {
 
     const tryZeroTouchConnect = async () => {
       while (!cancelled && transportModeRef.current === "disconnected" && !manualDisconnectRef.current) {
-        const delayMs = attempt === 0 ? 1500 : Math.min(30_000, 3000 * 2 ** (attempt - 1));
+        const delayMs = attempt === 0 ? 500 : Math.min(30_000, 2500 * 2 ** (attempt - 1));
         attempt++;
         await new Promise((r) => setTimeout(r, delayMs));
         if (
           cancelled ||
           transportModeRef.current !== "disconnected" ||
           manualDisconnectRef.current ||
-          pairedDevices.length === 0
+          pairedRef.current.length === 0
         ) {
           return;
         }
 
-        const primaryDevice = pairedDevices[0];
+        const primaryDevice = pairedRef.current[0];
         try {
-          const readyUsb = adbDevices.find((d) => d.state === "device" && isPhysicalUsbSerial(d.serial));
+          const readyUsb = adbDevicesRef.current.find((d) => d.state === "device" && isPhysicalUsbSerial(d.serial));
           if (readyUsb) {
             await desktopApi.connectUsbBridge(readyUsb.serial);
             return;
           }
 
-          const lanHost = lanDevices[0]?.host;
-          const lanPort = lanDevices[0]?.port || 28183;
+          let savedLan: { host?: string; port?: number } | null = null;
+          try {
+            const raw = localStorage.getItem("bridgeos.lastLanEndpoint");
+            if (raw) savedLan = JSON.parse(raw) as { host?: string; port?: number };
+          } catch {
+            // ignore
+          }
+          const lanHost = lanDevicesRef.current[0]?.host || savedLan?.host;
+          const lanPort = lanDevicesRef.current[0]?.port || savedLan?.port || 28183;
           if (lanHost) {
-            await desktopApi.connectLanBridge(lanHost, lanPort);
-            return;
+            try {
+              lastTargetRef.current = { mode: "lan", host: lanHost, port: lanPort };
+              await desktopApi.connectLanBridge(lanHost, lanPort);
+              return;
+            } catch {
+              // Saved LAN IP unreachable (likely on different network); fall through to Remote
+            }
           }
 
-          if (primaryDevice?.deviceId && settings.signalingUrl) {
+          if (attempt >= 2 && primaryDevice?.deviceId && settings.signalingUrl) {
             await handleConnectRemote(primaryDevice.deviceId);
             await new Promise((r) => setTimeout(r, 9000));
             if (cancelled || transportModeRef.current !== "disconnected") return;
@@ -1144,7 +1302,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [adbDevices, lanDevices, pairedDevices, settings.autoReconnect, settings.signalingUrl, transportMode]);
+  }, [adbDevices.length, lanDevices.length, pairedDevices.length, settings.autoReconnect, settings.signalingUrl, transportMode]);
 
   // Listen to Mac network changes (online/offline) and Mac sleep/wake clock jumps for WebRTC recovery
   useEffect(() => {
@@ -1224,8 +1382,19 @@ export function App() {
     if (!onlinePeer) return;
     const now = Date.now();
     if (now - lastAutoRemoteAttemptRef.current < 15_000) return;
-    lastAutoRemoteAttemptRef.current = now;
-    handleConnectRemote(onlinePeer.deviceId).catch(() => {});
+    const timer = window.setTimeout(() => {
+      if (
+        transportModeRef.current !== "disconnected" ||
+        manualDisconnectRef.current ||
+        lanDevicesRef.current.length > 0 ||
+        adbDevicesRef.current.some((d) => d.state === "device" && isPhysicalUsbSerial(d.serial))
+      ) {
+        return;
+      }
+      lastAutoRemoteAttemptRef.current = Date.now();
+      handleConnectRemote(onlinePeer.deviceId).catch(() => {});
+    }, 4000);
+    return () => window.clearTimeout(timer);
   }, [
     adbDevices,
     identity,
@@ -2016,7 +2185,7 @@ export function App() {
                     };
                     setQuickLookPreview({ ok: true, kind: "video", path: quickLookEntry.path, name: quickLookEntry.name, mimeType: quickLookEntry.mimeType, sizeBytes: quickLookEntry.sizeBytes });
                     setQuickLookLoading(false);
-                    setStreamDiagnostics({ sessionId, state: "Requesting video", bytesReceived: 0, totalBytes: quickLookEntry.sizeBytes, chunkCount: 0, rateBps: 0, ttfbMs: null });
+                    setStreamDiagnostics({ sessionId, state: "Initial buffering", bytesReceived: 0, totalBytes: quickLookEntry.sizeBytes, chunkCount: 0, rateBps: 0, ttfbMs: null });
                     setQuickLookStreamUrl(url);
                   });
                 } else {
@@ -2101,31 +2270,36 @@ export function App() {
                 });
                 setQuickLookLoading(false);
                 setQuickLookStreamUrl(null);
-                void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
-                  path: item.contentUri,
-                  mimeType: item.mimeType || "video/mp4",
-                  totalBytes: item.sizeBytes,
-                }).then(({ sessionId, url }) => {
-                  activeStreamSessionRef.current = {
-                    sessionId,
+                setStreamDiagnostics(null);
+                if (transportModeRef.current === "lan" || transportModeRef.current === "usb") {
+                  void sendMessage("files.stream_token_req", { path: item.contentUri, reqId: `tok-${Date.now()}` });
+                } else {
+                  void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
                     path: item.contentUri,
-                    startedAt: performance.now(),
-                    firstByteAt: null,
-                    bytesReceived: 0,
+                    mimeType: item.mimeType || "video/mp4",
                     totalBytes: item.sizeBytes,
-                    chunkCount: 0,
-                  };
-                  setStreamDiagnostics({
-                    sessionId,
-                    state: "Requesting video",
-                    bytesReceived: 0,
-                    totalBytes: item.sizeBytes,
-                    chunkCount: 0,
-                    rateBps: 0,
-                    ttfbMs: null,
+                  }).then(({ sessionId, url }) => {
+                    activeStreamSessionRef.current = {
+                      sessionId,
+                      path: item.contentUri,
+                      startedAt: performance.now(),
+                      firstByteAt: null,
+                      bytesReceived: 0,
+                      totalBytes: item.sizeBytes,
+                      chunkCount: 0,
+                    };
+                    setStreamDiagnostics({
+                      sessionId,
+                      state: "Initial buffering",
+                      bytesReceived: 0,
+                      totalBytes: item.sizeBytes,
+                      chunkCount: 0,
+                      rateBps: 0,
+                      ttfbMs: null,
+                    });
+                    setQuickLookStreamUrl(url);
                   });
-                  setQuickLookStreamUrl(url);
-                });
+                }
               }}
               onDownloadMedia={(item) =>
                 handleDownloadFile({

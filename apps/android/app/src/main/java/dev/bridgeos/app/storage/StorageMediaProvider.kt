@@ -578,4 +578,49 @@ class StorageMediaProvider(private val context: Context) {
             .put("elapsedMs", elapsedMs)
             .put("dataB64", Base64.encodeToString(buf, Base64.NO_WRAP))
     }
+
+    data class MediaStreamDescriptor(
+        val totalBytes: Long,
+        val mimeType: String,
+        val openAtOffset: (Long) -> java.io.InputStream?,
+    )
+
+    fun openMediaStreamDescriptor(relativePath: String): MediaStreamDescriptor? {
+        if (relativePath.startsWith("content://")) {
+            val uri = Uri.parse(relativePath)
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+            val total = pfd.statSize.coerceAtLeast(0L)
+            pfd.close()
+            val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+            return MediaStreamDescriptor(total, mime) { offset ->
+                val fd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@MediaStreamDescriptor null
+                val fis = FileInputStream(fd.fileDescriptor)
+                if (offset > 0) fis.channel.position(offset)
+                object : java.io.FilterInputStream(fis) {
+                    override fun close() {
+                        try { super.close() } finally { fd.close() }
+                    }
+                }
+            }
+        }
+        val file = resolveSafeFile(relativePath) ?: return null
+        if (!file.exists() || !file.isFile) return null
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: when (ext) {
+                "mp4", "m4v" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                "mp3" -> "audio/mpeg"
+                "m4a" -> "audio/mp4"
+                "wav" -> "audio/wav"
+                else -> "application/octet-stream"
+            }
+        return MediaStreamDescriptor(file.length(), mime) { offset ->
+            val fis = FileInputStream(file)
+            if (offset > 0) fis.channel.position(offset)
+            fis
+        }
+    }
 }

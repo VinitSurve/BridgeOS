@@ -549,6 +549,7 @@ pub fn run() {
             call_audio::call_audio_start,
             call_audio::call_audio_stop,
             media_proxy::media_proxy_open,
+            media_proxy::media_proxy_stats,
             media_proxy::media_proxy_close,
             media_proxy::media_proxy_fulfill,
         ])

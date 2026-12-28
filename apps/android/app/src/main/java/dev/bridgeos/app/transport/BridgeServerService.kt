@@ -154,6 +154,9 @@ class BridgeServerService : Service() {
             sendSignedToActiveMac(msgType, payload)
         }
     }
+    private val directMediaServer by lazy {
+        dev.bridgeos.app.storage.DirectHttpMediaServer(storageProvider)
+    }
     lateinit var clipboardSync: ClipboardSyncManager
         private set
     lateinit var mirrorManager: RemoteMirrorManager
@@ -539,10 +542,12 @@ class BridgeServerService : Service() {
         controlScope.cancel()
         mediaIoScope.cancel()
         controlFifoDispatcher.close()
+        directMediaServer.stop()
     }
 
     fun emergencyDisconnect() {
         manualRemoteStop = true
+        directMediaServer.revokeAll()
         signalingReconnectJob?.cancel()
         BridgeAccessibilityService.remoteSessionAuthorized = false
         h264Streamer.stop("Emergency disconnect")
@@ -1445,6 +1450,32 @@ class BridgeServerService : Service() {
                     val res = storageProvider.readFileStreamChunk(path, offset, length, reqId)
                     Log.i(TAG, "[STREAM] reqId=$reqId path=$path offset=$offset len=${res.optInt("length", 0)} total=${res.optLong("totalBytes", 0)} ok=${res.optBoolean("ok", false)}")
                     sendSignedToActiveMac("files.stream_res", res)
+                }
+            }
+            "files.stream_token_req" -> {
+                val path = p.optString("path", "")
+                val reqId = p.optString("reqId", "")
+                mediaIoScope.launch {
+                    val started = directMediaServer.startIfNeeded()
+                    val desc = if (started) storageProvider.openMediaStreamDescriptor(path) else null
+                    val res = if (desc != null) {
+                        val token = directMediaServer.issueToken(path)
+                        JSONObject()
+                            .put("ok", true)
+                            .put("reqId", reqId)
+                            .put("path", path)
+                            .put("httpPort", directMediaServer.port)
+                            .put("streamToken", token)
+                            .put("totalBytes", desc.totalBytes)
+                            .put("mimeType", desc.mimeType)
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("reqId", reqId)
+                            .put("path", path)
+                            .put("error", if (!started) "HTTP media server unavailable" else "File not found")
+                    }
+                    sendSignedToActiveMac("files.stream_token_res", res)
                 }
             }
             "files.mkdir_req" -> {

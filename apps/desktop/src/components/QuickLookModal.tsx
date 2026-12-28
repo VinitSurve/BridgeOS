@@ -37,12 +37,12 @@ export interface FilePreviewPayload {
 export interface StreamDiagnostics {
   sessionId: string;
   state:
-    | "Connecting to Android"
-    | "Requesting video"
-    | "Receiving video data"
-    | "Buffering"
+    | "Connecting"
+    | "Initial buffering"
     | "Playing"
+    | "Buffering during playback"
     | "Paused"
+    | "Seeking"
     | "Completed"
     | "Failed";
   bytesReceived: number;
@@ -50,6 +50,7 @@ export interface StreamDiagnostics {
   chunkCount: number;
   rateBps: number;
   ttfbMs: number | null;
+  direct?: boolean;
   error?: string | null;
 }
 
@@ -100,7 +101,9 @@ export function QuickLookModal({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  const [seeking, setSeeking] = useState(false);
   const [completed, setCompleted] = useState(false);
+  const [bufferedSec, setBufferedSec] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -113,7 +116,9 @@ export function QuickLookModal({
   useEffect(() => {
     setPlaying(false);
     setBuffering(false);
+    setSeeking(false);
     setCompleted(false);
+    setBufferedSec(0);
     setCurrentTime(0);
     setDuration(0);
     setVideoError(null);
@@ -190,13 +195,15 @@ export function QuickLookModal({
     ? "Failed"
     : completed
       ? "Completed"
-      : buffering
-        ? "Buffering"
-        : playing
-          ? "Playing"
-          : hasFirstFrame
-            ? "Paused"
-            : streamDiagnostics?.state ?? (streamUrl ? "Requesting video" : "Connecting to Android");
+      : seeking
+        ? "Seeking"
+        : buffering
+          ? (hasFirstFrame ? "Buffering during playback" : "Initial buffering")
+          : playing
+            ? "Playing"
+            : hasFirstFrame
+              ? "Paused"
+              : streamDiagnostics?.state ?? (streamUrl ? "Initial buffering" : "Connecting");
 
   return (
     <div
@@ -253,7 +260,7 @@ export function QuickLookModal({
                 {formatBytes(entry.sizeBytes)}
                 {preview?.mimeType ? ` · ${preview.mimeType}` : ""}
                 {preview?.kind === "video" && streamDiagnostics
-                  ? ` · ${playerStateLabel}${streamDiagnostics.chunkCount > 0 ? ` (${streamDiagnostics.chunkCount} chunks · ${formatBytes(streamDiagnostics.bytesReceived)})` : ""}`
+                  ? ` · ${playerStateLabel} · ${(streamDiagnostics.rateBps / (1024 * 1024)).toFixed(1)} MB/s · ${formatBytes(streamDiagnostics.bytesReceived)}${bufferedSec > 0 ? ` · ${bufferedSec.toFixed(1)}s buffered` : ""}`
                   : ""}
               </div>
             </div>
@@ -357,8 +364,24 @@ export function QuickLookModal({
                     style={{ width: "100%", maxHeight: "62vh", objectFit: "contain", display: "block" }}
                     onLoadStart={() => setBuffering(true)}
                     onWaiting={() => setBuffering(true)}
+                    onSeeking={() => {
+                      setSeeking(true);
+                      setBuffering(true);
+                    }}
+                    onSeeked={() => {
+                      setSeeking(false);
+                      setBuffering(false);
+                    }}
+                    onProgress={() => {
+                      const v = videoRef.current;
+                      if (v && v.buffered.length > 0) {
+                        const end = v.buffered.end(v.buffered.length - 1);
+                        setBufferedSec(Math.max(0, end - v.currentTime));
+                      }
+                    }}
                     onCanPlay={() => {
                       setBuffering(false);
+                      setSeeking(false);
                       setHasFirstFrame(true);
                     }}
                     onLoadedData={() => {

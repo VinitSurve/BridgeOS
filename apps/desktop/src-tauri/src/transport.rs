@@ -242,6 +242,10 @@ impl TransportManager {
                 String::from_utf8_lossy(&forward.stderr).trim()
             ));
         }
+        // Forward direct authenticated HTTP Range media port 28185 on USB
+        let _ = std::process::Command::new(adb_bin)
+            .args(["-s", serial, "forward", "tcp:28185", "tcp:28185"])
+            .output();
         // Also reverse-forward desktop pairing/callback port 28184 so phone can reach desktop on USB
         let _ = std::process::Command::new(adb_bin)
             .args(["-s", serial, "reverse", "tcp:28184", "tcp:28184"])
