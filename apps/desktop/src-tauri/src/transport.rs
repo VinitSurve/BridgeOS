@@ -247,7 +247,13 @@ impl TransportManager {
             .args(["-s", serial, "reverse", "tcp:28184", "tcp:28184"])
             .output();
 
-        self.connect_websocket(app, "ws://127.0.0.1:28183/bridge", "usb".to_string())
+        let is_wireless_adb = serial.contains("_adb-tls-")
+            || serial
+                .rsplit_once(':')
+                .map(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false);
+        let mode = if is_wireless_adb { "lan" } else { "usb" };
+        self.connect_websocket(app, "ws://127.0.0.1:28183/bridge", mode.to_string())
             .await
     }
 

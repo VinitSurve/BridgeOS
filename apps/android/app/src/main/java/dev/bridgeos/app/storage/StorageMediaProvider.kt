@@ -495,11 +495,52 @@ class StorageMediaProvider(private val context: Context) {
         }
     }
 
-    fun readFileStreamChunk(relativePath: String, offset: Long, length: Int): JSONObject {
+    fun readFileStreamChunk(relativePath: String, offset: Long, length: Int, reqId: String = ""): JSONObject {
+        val t0 = System.nanoTime()
+        if (relativePath.startsWith("content://")) {
+            return try {
+                val uri = Uri.parse(relativePath)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: return JSONObject().put("ok", false).put("reqId", reqId).put("error", "Cannot open content URI")
+                pfd.use {
+                    val total = it.statSize.coerceAtLeast(0L)
+                    val safeOffset = offset.coerceIn(0L, total)
+                    val safeLen = length.coerceIn(1, 256 * 1024)
+                    val toRead = minOf(safeLen.toLong(), total - safeOffset).toInt()
+                    val buf = ByteArray(toRead)
+                    if (toRead > 0) {
+                        FileInputStream(it.fileDescriptor).use { fis ->
+                            fis.channel.position(safeOffset)
+                            var filled = 0
+                            while (filled < toRead) {
+                                val r = fis.read(buf, filled, toRead - filled)
+                                if (r <= 0) break
+                                filled += r
+                            }
+                        }
+                    }
+                    val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                    JSONObject()
+                        .put("ok", true)
+                        .put("reqId", reqId)
+                        .put("path", relativePath)
+                        .put("offset", safeOffset)
+                        .put("length", toRead)
+                        .put("totalBytes", total)
+                        .put("mimeType", mime)
+                        .put("eof", safeOffset + toRead >= total)
+                        .put("elapsedMs", elapsedMs)
+                        .put("dataB64", Base64.encodeToString(buf, Base64.NO_WRAP))
+                }
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("reqId", reqId).put("error", e.message ?: "Content stream error")
+            }
+        }
         val file = resolveSafeFile(relativePath)
-            ?: return JSONObject().put("ok", false).put("error", "Invalid path")
+            ?: return JSONObject().put("ok", false).put("reqId", reqId).put("error", "Invalid path")
         if (!file.exists() || !file.isFile) {
-            return JSONObject().put("ok", false).put("error", "File not found")
+            return JSONObject().put("ok", false).put("reqId", reqId).put("error", "File not found")
         }
         val total = file.length()
         val safeOffset = offset.coerceIn(0L, total)
@@ -514,15 +555,27 @@ class StorageMediaProvider(private val context: Context) {
         }
         val ext = file.extension.lowercase()
         val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-            ?: "application/octet-stream"
+            ?: when (ext) {
+                "mp4", "m4v" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                "mp3" -> "audio/mpeg"
+                "m4a" -> "audio/mp4"
+                "wav" -> "audio/wav"
+                else -> "application/octet-stream"
+            }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return JSONObject()
             .put("ok", true)
+            .put("reqId", reqId)
             .put("path", relativePath)
             .put("offset", safeOffset)
             .put("length", toRead)
             .put("totalBytes", total)
             .put("mimeType", mime)
             .put("eof", safeOffset + toRead >= total)
+            .put("elapsedMs", elapsedMs)
             .put("dataB64", Base64.encodeToString(buf, Base64.NO_WRAP))
     }
 }

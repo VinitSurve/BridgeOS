@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   ChevronLeft,
   ChevronRight,
   Download,
   File as FileIcon,
-  Film,
   Loader2,
   Maximize2,
   Minimize2,
   Music,
   Pause,
   Play,
+  RefreshCw,
   Volume2,
   VolumeX,
   X,
@@ -33,15 +34,35 @@ export interface FilePreviewPayload {
   error?: string;
 }
 
+export interface StreamDiagnostics {
+  sessionId: string;
+  state:
+    | "Connecting to Android"
+    | "Requesting video"
+    | "Receiving video data"
+    | "Buffering"
+    | "Playing"
+    | "Paused"
+    | "Completed"
+    | "Failed";
+  bytesReceived: number;
+  totalBytes: number;
+  chunkCount: number;
+  rateBps: number;
+  ttfbMs: number | null;
+  error?: string | null;
+}
+
 interface QuickLookModalProps {
   entry: FileEntry;
   preview: FilePreviewPayload | null;
   loading: boolean;
   streamUrl: string | null;
-  streamProgress?: { loaded: number; total: number } | null;
+  streamDiagnostics?: StreamDiagnostics | null;
   hasPrev: boolean;
   hasNext: boolean;
   onClose: () => void;
+  onRetry?: () => void;
   onPrev: () => void;
   onNext: () => void;
   onDownload: (entry: FileEntry) => void;
@@ -66,10 +87,11 @@ export function QuickLookModal({
   preview,
   loading,
   streamUrl,
-  streamProgress,
+  streamDiagnostics,
   hasPrev,
   hasNext,
   onClose,
+  onRetry,
   onPrev,
   onNext,
   onDownload,
@@ -77,6 +99,8 @@ export function QuickLookModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [completed, setCompleted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -84,13 +108,17 @@ export function QuickLookModal({
   const [speed, setSpeed] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
 
   useEffect(() => {
     setPlaying(false);
+    setBuffering(false);
+    setCompleted(false);
     setCurrentTime(0);
     setDuration(0);
     setVideoError(null);
-  }, [entry.path]);
+    setHasFirstFrame(false);
+  }, [entry.path, streamUrl]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -116,18 +144,12 @@ export function QuickLookModal({
         }
       } else if (e.key === " " && preview?.kind === "video" && videoRef.current) {
         e.preventDefault();
-        if (videoRef.current.paused) {
-          void videoRef.current.play();
-        } else {
-          videoRef.current.pause();
-        }
+        if (videoRef.current.paused) void videoRef.current.play();
+        else videoRef.current.pause();
       } else if ((e.key === "f" || e.key === "F") && preview?.kind === "video" && containerRef.current) {
         e.preventDefault();
-        if (document.fullscreenElement) {
-          void document.exitFullscreen();
-        } else {
-          void containerRef.current.requestFullscreen();
-        }
+        if (document.fullscreenElement) void document.exitFullscreen();
+        else void containerRef.current.requestFullscreen();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -153,6 +175,18 @@ export function QuickLookModal({
     if (videoRef.current) videoRef.current.playbackRate = next;
   };
 
+  const playerStateLabel: StreamDiagnostics["state"] = videoError || streamDiagnostics?.error
+    ? "Failed"
+    : completed
+      ? "Completed"
+      : buffering
+        ? "Buffering"
+        : playing
+          ? "Playing"
+          : hasFirstFrame
+            ? "Paused"
+            : streamDiagnostics?.state ?? (streamUrl ? "Requesting video" : "Connecting to Android");
+
   return (
     <div
       style={{
@@ -162,8 +196,9 @@ export function QuickLookModal({
         background: "rgba(0, 0, 0, 0.72)",
         backdropFilter: "blur(18px)",
         display: "flex",
-        flexDirection: "column",
-        padding: 24,
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 20,
       }}
       onClick={onClose}
     >
@@ -171,8 +206,7 @@ export function QuickLookModal({
         ref={containerRef}
         onClick={(e) => e.stopPropagation()}
         style={{
-          margin: "auto",
-          width: "min(980px, 94vw)",
+          width: "min(920px, 92vw)",
           maxHeight: "88vh",
           background: "var(--bg-elevated, #1c1c1e)",
           borderRadius: 16,
@@ -188,28 +222,37 @@ export function QuickLookModal({
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "12px 16px",
+            padding: "11px 16px",
             borderBottom: "0.5px solid var(--apple-sep)",
             gap: 12,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <button type="button" className="btn" disabled={!hasPrev} onClick={onPrev} title="Previous (Left Arrow)">
-              <ChevronLeft size={16} />
+              <ChevronLeft size={15} />
             </button>
             <button type="button" className="btn" disabled={!hasNext} onClick={onNext} title="Next (Right Arrow)">
-              <ChevronRight size={16} />
+              <ChevronRight size={15} />
             </button>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 600, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            <div style={{ minWidth: 0, marginLeft: 4 }}>
+              <div style={{ fontWeight: 600, fontSize: 14.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {entry.name}
               </div>
-              <div style={{ fontSize: 12, color: "var(--apple-label-2)" }}>
-                {formatBytes(entry.sizeBytes)} {preview?.mimeType ? `· ${preview.mimeType}` : ""}
+              <div className="tabular" style={{ fontSize: 12, color: "var(--apple-label-2)" }}>
+                {formatBytes(entry.sizeBytes)}
+                {preview?.mimeType ? ` · ${preview.mimeType}` : ""}
+                {preview?.kind === "video" && streamDiagnostics
+                  ? ` · ${playerStateLabel}${streamDiagnostics.chunkCount > 0 ? ` (${streamDiagnostics.chunkCount} chunks · ${formatBytes(streamDiagnostics.bytesReceived)})` : ""}`
+                  : ""}
               </div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onRetry && preview?.kind === "video" && (
+              <button type="button" className="btn" onClick={onRetry} title="Retry Stream">
+                <RefreshCw size={14} /> Retry
+              </button>
+            )}
             <button type="button" className="btn" onClick={() => onDownload(entry)}>
               <Download size={14} /> Download
             </button>
@@ -223,24 +266,29 @@ export function QuickLookModal({
         <div
           style={{
             flex: 1,
-            minHeight: 340,
+            minHeight: 260,
             overflow: "auto",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            padding: 18,
-            background: "var(--bg-base, #000)",
+            padding: 16,
+            background: "var(--bg-base, #111)",
           }}
         >
           {loading ? (
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, color: "var(--apple-label-2)" }}>
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, color: "var(--apple-label-2)", padding: 24 }}>
               <Loader2 size={28} className="spin" />
-              <span>Loading Quick Look preview…</span>
+              <span style={{ fontSize: 14 }}>Connecting to Android…</span>
             </div>
           ) : !preview || !preview.ok ? (
-            <div style={{ textAlign: "center", color: "var(--apple-label-2)" }}>
-              <FileIcon size={40} style={{ marginBottom: 10, opacity: 0.7 }} />
-              <div style={{ fontWeight: 600 }}>{preview?.error || "Preview unavailable"}</div>
+            <div style={{ textAlign: "center", color: "var(--apple-label-2)", padding: 24 }}>
+              <AlertCircle size={36} style={{ marginBottom: 10, color: "var(--apple-red)" }} />
+              <div style={{ fontWeight: 600, color: "var(--apple-label)" }}>{preview?.error || "Preview unavailable"}</div>
+              {onRetry && (
+                <button type="button" className="btn btn-primary" style={{ marginTop: 14 }} onClick={onRetry}>
+                  <RefreshCw size={14} /> Retry
+                </button>
+              )}
             </div>
           ) : preview.kind === "image" && preview.dataB64 ? (
             <img
@@ -287,95 +335,163 @@ export function QuickLookModal({
             </div>
           ) : preview.kind === "video" ? (
             <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
-              {streamUrl ? (
-                <>
+              <div style={{ position: "relative", borderRadius: 10, overflow: "hidden", background: "#000", display: "flex", alignItems: "center", justifyContent: "center", minHeight: 280 }}>
+                {streamUrl ? (
                   <video
                     ref={videoRef}
                     src={streamUrl}
-                    style={{ width: "100%", maxHeight: "62vh", background: "#000", borderRadius: 10, objectFit: "contain" }}
-                    onPlay={() => setPlaying(true)}
+                    autoPlay
+                    playsInline
+                    preload="auto"
+                    style={{ width: "100%", maxHeight: "62vh", objectFit: "contain", display: "block" }}
+                    onLoadStart={() => setBuffering(true)}
+                    onWaiting={() => setBuffering(true)}
+                    onCanPlay={() => {
+                      setBuffering(false);
+                      setHasFirstFrame(true);
+                    }}
+                    onLoadedData={() => {
+                      setBuffering(false);
+                      setHasFirstFrame(true);
+                    }}
+                    onPlay={() => {
+                      setPlaying(true);
+                      setCompleted(false);
+                      setBuffering(false);
+                    }}
                     onPause={() => setPlaying(false)}
+                    onEnded={() => {
+                      setPlaying(false);
+                      setCompleted(true);
+                    }}
                     onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime ?? 0)}
                     onLoadedMetadata={() => setDuration(videoRef.current?.duration ?? 0)}
-                    onError={() => setVideoError("Playback failed: format or codec unsupported by WebView.")}
+                    onError={() => {
+                      setBuffering(false);
+                      setVideoError("Playback failed: codec or container unsupported by WebKit/AVFoundation.");
+                    }}
                     onClick={togglePlay}
                   />
-                  {videoError && <div style={{ color: "var(--apple-red)", fontSize: 13, textAlign: "center" }}>{videoError}</div>}
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderRadius: 10, background: "var(--bg-elevated)" }}>
-                    <button type="button" className="btn" onClick={togglePlay} aria-label={playing ? "Pause" : "Play"}>
-                      {playing ? <Pause size={15} /> : <Play size={15} />}
-                    </button>
-                    <span className="tabular" style={{ fontSize: 12.5, minWidth: 42 }}>{formatTime(currentTime)}</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={duration || 100}
-                      step={0.1}
-                      value={currentTime}
-                      onChange={(e) => {
-                        const t = Number(e.target.value);
-                        setCurrentTime(t);
-                        if (videoRef.current) videoRef.current.currentTime = t;
-                      }}
-                      style={{ flex: 1 }}
-                      aria-label="Seek"
-                    />
-                    <span className="tabular" style={{ fontSize: 12.5, minWidth: 42 }}>{formatTime(duration)}</span>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        const nextMuted = !muted;
-                        setMuted(nextMuted);
-                        if (videoRef.current) videoRef.current.muted = nextMuted;
-                      }}
-                      aria-label={muted ? "Unmute" : "Mute"}
-                    >
-                      {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={muted ? 0 : volume}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setVolume(v);
-                        setMuted(v === 0);
-                        if (videoRef.current) {
-                          videoRef.current.volume = v;
-                          videoRef.current.muted = v === 0;
-                        }
-                      }}
-                      style={{ width: 68 }}
-                      aria-label="Volume"
-                    />
-                    <button type="button" className="btn" onClick={cycleSpeed} title="Playback Speed">
-                      {speed}x
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        if (document.fullscreenElement) void document.exitFullscreen();
-                        else if (containerRef.current) void containerRef.current.requestFullscreen();
-                      }}
-                      title="Fullscreen (F)"
-                    >
-                      {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-                    </button>
+                ) : null}
+
+                {(!streamUrl || buffering) && !videoError && !streamDiagnostics?.error && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 10,
+                      background: hasFirstFrame ? "rgba(0,0,0,0.45)" : "rgba(18,18,22,0.92)",
+                      color: "#fff",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <Loader2 size={28} className="spin" />
+                    <div style={{ fontSize: 14, fontWeight: 500 }}>{playerStateLabel}…</div>
+                    {streamDiagnostics && streamDiagnostics.bytesReceived > 0 && (
+                      <div className="tabular" style={{ fontSize: 12.5, opacity: 0.8 }}>
+                        {formatBytes(streamDiagnostics.bytesReceived)} / {formatBytes(streamDiagnostics.totalBytes)}
+                        {streamDiagnostics.ttfbMs != null ? ` · TTFB ${streamDiagnostics.ttfbMs} ms` : ""}
+                      </div>
+                    )}
                   </div>
-                </>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, color: "var(--apple-label-2)", padding: 32 }}>
-                  <Film size={32} />
-                  <div>
-                    Streaming video from Android…
-                    {streamProgress && streamProgress.total > 0
-                      ? ` ${Math.round((streamProgress.loaded / streamProgress.total) * 100)}%`
-                      : ""}
+                )}
+
+                {(videoError || streamDiagnostics?.error) && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 10,
+                      background: "rgba(18,18,22,0.95)",
+                      color: "#fff",
+                      padding: 24,
+                      textAlign: "center",
+                    }}
+                  >
+                    <AlertCircle size={34} color="var(--apple-red)" />
+                    <div style={{ fontWeight: 600 }}>{videoError || streamDiagnostics?.error}</div>
+                    {onRetry && (
+                      <button type="button" className="btn btn-primary" onClick={onRetry}>
+                        <RefreshCw size={14} /> Retry Stream
+                      </button>
+                    )}
                   </div>
+                )}
+              </div>
+
+              {streamUrl && (
+                <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderRadius: 10, background: "var(--bg-elevated)" }}>
+                  <button type="button" className="btn" onClick={togglePlay} aria-label={playing ? "Pause" : "Play"}>
+                    {playing ? <Pause size={15} /> : <Play size={15} />}
+                  </button>
+                  <span className="tabular" style={{ fontSize: 12.5, minWidth: 42 }}>{formatTime(currentTime)}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={duration || 100}
+                    step={0.1}
+                    value={currentTime}
+                    onChange={(e) => {
+                      const t = Number(e.target.value);
+                      setCurrentTime(t);
+                      if (videoRef.current) videoRef.current.currentTime = t;
+                    }}
+                    style={{ flex: 1 }}
+                    aria-label="Seek"
+                  />
+                  <span className="tabular" style={{ fontSize: 12.5, minWidth: 42 }}>{formatTime(duration)}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      const nextMuted = !muted;
+                      setMuted(nextMuted);
+                      if (videoRef.current) videoRef.current.muted = nextMuted;
+                    }}
+                    aria-label={muted ? "Unmute" : "Mute"}
+                  >
+                    {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setVolume(v);
+                      setMuted(v === 0);
+                      if (videoRef.current) {
+                        videoRef.current.volume = v;
+                        videoRef.current.muted = v === 0;
+                      }
+                    }}
+                    style={{ width: 68 }}
+                    aria-label="Volume"
+                  />
+                  <button type="button" className="btn" onClick={cycleSpeed} title="Playback Speed">
+                    {speed}x
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      if (document.fullscreenElement) void document.exitFullscreen();
+                      else if (containerRef.current) void containerRef.current.requestFullscreen();
+                    }}
+                    title="Fullscreen (F)"
+                  >
+                    {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                  </button>
                 </div>
               )}
             </div>
@@ -384,9 +500,9 @@ export function QuickLookModal({
               <Music size={44} style={{ color: "var(--apple-blue)" }} />
               <div style={{ fontWeight: 600 }}>{entry.name}</div>
               {streamUrl ? (
-                <audio controls src={streamUrl} style={{ width: 340 }} />
+                <audio controls autoPlay src={streamUrl} style={{ width: 340 }} />
               ) : (
-                <div style={{ color: "var(--apple-label-2)", fontSize: 13 }}>Loading audio stream…</div>
+                <div style={{ color: "var(--apple-label-2)", fontSize: 13 }}>Connecting audio stream…</div>
               )}
             </div>
           ) : (

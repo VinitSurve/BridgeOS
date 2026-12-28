@@ -835,6 +835,7 @@ interface GalleryPageProps {
   previewDataById: Record<string, { dataUrl: string; mimeType: string }>;
   onRefreshGallery: () => void;
   onRequestPreview: (item: MediaItem) => void;
+  onOpenStreamPlayer?: (item: MediaItem) => void;
   onDownloadMedia: (item: MediaItem) => void;
 }
 
@@ -844,6 +845,7 @@ export function GalleryPage({
   previewDataById,
   onRefreshGallery,
   onRequestPreview,
+  onOpenStreamPlayer,
   onDownloadMedia,
 }: GalleryPageProps) {
   const [filterKind, setFilterKind] = useState<"all" | "image" | "video">("all");
@@ -908,17 +910,19 @@ export function GalleryPage({
       />
 
       {selected && (
-        <div className="card" style={{ padding: 20 }}>
-          <div style={{ display: "flex", gap: 22, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="card" style={{ padding: 18 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(260px, 380px) 1fr", gap: 22, alignItems: "center" }}>
             <div
               style={{
-                background: "#090a0d",
+                background: "var(--bg-base, #090a0d)",
                 borderRadius: 12,
-                padding: 10,
+                overflow: "hidden",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                minWidth: 280,
+                aspectRatio: "16 / 10",
+                position: "relative",
+                boxShadow: "inset 0 0 0 0.5px var(--apple-sep)",
               }}
             >
               {previewDataById[selected.id]?.mimeType.startsWith("video/") ? (
@@ -926,7 +930,7 @@ export function GalleryPage({
                   src={previewDataById[selected.id]!.dataUrl}
                   controls
                   autoPlay
-                  style={{ maxHeight: 320, maxWidth: 480, borderRadius: 8 }}
+                  style={{ width: "100%", height: "100%", objectFit: "contain" }}
                 />
               ) : (
                 (previewDataById[selected.id]?.dataUrl || selected.thumbnailB64) && (
@@ -936,32 +940,58 @@ export function GalleryPage({
                       `data:image/jpeg;base64,${selected.thumbnailB64}`
                     }
                     alt={selected.name}
-                    style={{ maxHeight: 320, maxWidth: 460, borderRadius: 8, objectFit: "contain" }}
+                    style={{ width: "100%", height: "100%", objectFit: "contain" }}
                   />
                 )
               )}
+              {selected.mediaType === "video" && onOpenStreamPlayer && (
+                <button
+                  type="button"
+                  onClick={() => onOpenStreamPlayer(selected)}
+                  title="Stream Video"
+                  style={{
+                    position: "absolute",
+                    width: 48,
+                    height: 48,
+                    borderRadius: "50%",
+                    border: "none",
+                    background: "rgba(0,0,0,0.68)",
+                    color: "#fff",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
+                    backdropFilter: "blur(8px)",
+                  }}
+                >
+                  <Play size={20} fill="#fff" />
+                </button>
+              )}
             </div>
-            <div style={{ flex: 1, minWidth: 240 }}>
-              <div style={{ fontWeight: 700, fontSize: 19, letterSpacing: "-0.02em" }}>
+            <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ fontWeight: 600, fontSize: 18, letterSpacing: "-0.02em", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {selected.name}
               </div>
-              <div className="tabular" style={{ fontSize: 14.5, color: "var(--apple-label-2)", marginTop: 6 }}>
-                Album: {selected.albumName} · {selected.width}×{selected.height} ·{" "}
+              <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>
+                {selected.albumName} · {selected.width}×{selected.height} ·{" "}
                 {(selected.sizeBytes / (1024 * 1024)).toFixed(2)} MB
                 {selected.durationMs ? ` · ${Math.round(selected.durationMs / 1000)}s` : ""}
               </div>
-              <div style={{ display: "flex", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
-                <button type="button" className="btn" onClick={() => onRequestPreview(selected)}>
-                  Load {selected.mediaType === "video" ? "Video Stream" : "Full Preview"}
-                </button>
-                <button type="button" className="btn" onClick={() => setFullscreenPreview(true)}>
-                  <Maximize2 size={15} /> Fullscreen
-                </button>
-                <button type="button" className="btn btn-primary" onClick={() => onDownloadMedia(selected)}>
-                  <Download size={15} /> Download Original to Mac
+              <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap" }}>
+                {selected.mediaType === "video" && onOpenStreamPlayer ? (
+                  <button type="button" className="btn btn-primary" onClick={() => onOpenStreamPlayer(selected)}>
+                    <Play size={14} /> Stream Video
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-primary" onClick={() => setFullscreenPreview(true)}>
+                    <Maximize2 size={14} /> Quick Look
+                  </button>
+                )}
+                <button type="button" className="btn" onClick={() => onDownloadMedia(selected)}>
+                  <Download size={14} /> Download
                 </button>
                 <button type="button" className="btn" onClick={() => setSelected(null)}>
-                  Close Preview
+                  Close
                 </button>
               </div>
             </div>

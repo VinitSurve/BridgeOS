@@ -1,4 +1,5 @@
 mod call_audio;
+mod media_proxy;
 mod crypto_store;
 mod files;
 mod scrcpy_mgr;
@@ -511,6 +512,7 @@ pub fn run() {
                 transport_mgr,
             });
             app.manage(call_audio::CallAudioState::default());
+            app.manage(media_proxy::MediaProxyState::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -546,6 +548,9 @@ pub fn run() {
             call_audio::call_audio_status,
             call_audio::call_audio_start,
             call_audio::call_audio_stop,
+            media_proxy::media_proxy_open,
+            media_proxy::media_proxy_close,
+            media_proxy::media_proxy_fulfill,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BridgeOS desktop application")

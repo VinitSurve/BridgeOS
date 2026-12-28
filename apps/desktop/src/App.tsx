@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { WebRtcCallAudioClient } from "./services/webrtcCallAudio";
-import { QuickLookModal, type FilePreviewPayload } from "./components/QuickLookModal";
+import { QuickLookModal, type FilePreviewPayload, type StreamDiagnostics } from "./components/QuickLookModal";
+
+function isPhysicalUsbSerial(serial: string): boolean {
+  if (!serial) return false;
+  if (serial.includes("_adb-tls-connect") || serial.includes("_adb-tls-pairing")) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(serial)) return false;
+  return true;
+}
 import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
@@ -106,8 +114,16 @@ export function App() {
   const [quickLookPreview, setQuickLookPreview] = useState<FilePreviewPayload | null>(null);
   const [quickLookLoading, setQuickLookLoading] = useState(false);
   const [quickLookStreamUrl, setQuickLookStreamUrl] = useState<string | null>(null);
-  const [quickLookStreamProgress, setQuickLookStreamProgress] = useState<{ loaded: number; total: number } | null>(null);
-  const streamChunksRef = useRef<{ path: string; chunks: Uint8Array[]; loaded: number; mimeType: string } | null>(null);
+  const [streamDiagnostics, setStreamDiagnostics] = useState<StreamDiagnostics | null>(null);
+  const activeStreamSessionRef = useRef<{
+    sessionId: string;
+    path: string;
+    startedAt: number;
+    firstByteAt: number | null;
+    bytesReceived: number;
+    totalBytes: number;
+    chunkCount: number;
+  } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesLatencyMs, setFilesLatencyMs] = useState<number | null>(null);
   const [dirHistory, setDirHistory] = useState<{ stack: string[]; idx: number }>({ stack: ["/"], idx: 0 });
@@ -186,6 +202,23 @@ export function App() {
   useEffect(() => {
     transportModeRef.current = transportMode;
   }, [transportMode]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ reqId: string; sessionId: string; path: string; offset: number; length: number }>(
+      "media_proxy_fetch",
+      (ev) => {
+        const { reqId, path, offset, length } = ev.payload;
+        void sendMessageRef.current("files.stream_req", { reqId, path, offset, length });
+      },
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     adbDevicesRef.current = adbDevices;
@@ -332,7 +365,7 @@ export function App() {
       if (transportModeRef.current !== "disconnected") {
         setAuthState("authenticating");
       } else if (isTauriRuntime()) {
-        const readyUsb = adbDevicesRef.current.find((d) => d.state === "device");
+        const readyUsb = adbDevicesRef.current.find((d) => d.state === "device" && isPhysicalUsbSerial(d.serial));
         if (readyUsb) {
           manualDisconnectRef.current = false;
           lastTargetRef.current = { mode: "usb", serial: readyUsb.serial };
@@ -700,40 +733,90 @@ export function App() {
         setQuickLookPreview(res);
         setQuickLookLoading(false);
         if (res.ok && (res.kind === "video" || res.kind === "audio") && res.path) {
-          streamChunksRef.current = { path: res.path, chunks: [], loaded: 0, mimeType: res.mimeType || "video/mp4" };
-          setQuickLookStreamProgress({ loaded: 0, total: res.sizeBytes ?? 0 });
-          void sendMessage("files.stream_req", { path: res.path, offset: 0, length: 262144 });
+          const totalBytes = res.sizeBytes ?? 0;
+          const mimeType = res.mimeType || (res.kind === "video" ? "video/mp4" : "audio/mpeg");
+          invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+            path: res.path,
+            mimeType,
+            totalBytes,
+          })
+            .then(({ sessionId, url }) => {
+              activeStreamSessionRef.current = {
+                sessionId,
+                path: res.path!,
+                startedAt: performance.now(),
+                firstByteAt: null,
+                bytesReceived: 0,
+                totalBytes,
+                chunkCount: 0,
+              };
+              setStreamDiagnostics({
+                sessionId,
+                state: "Requesting video",
+                bytesReceived: 0,
+                totalBytes,
+                chunkCount: 0,
+                rateBps: 0,
+                ttfbMs: null,
+              });
+              setQuickLookStreamUrl(url);
+            })
+            .catch((e: unknown) => {
+              setStreamDiagnostics({
+                sessionId: "",
+                state: "Failed",
+                bytesReceived: 0,
+                totalBytes,
+                chunkCount: 0,
+                rateBps: 0,
+                ttfbMs: null,
+                error: String(e),
+              });
+            });
         }
         break;
       }
       case "files.stream_res": {
         const ok = Boolean(payload.ok);
-        const path = String(payload.path ?? "");
+        const reqId = String(payload.reqId ?? "");
         const dataB64 = String(payload.dataB64 ?? "");
-        const offset = Number(payload.offset ?? 0);
         const total = Number(payload.totalBytes ?? 0);
-        const eof = Boolean(payload.eof);
         const mime = String(payload.mimeType ?? "video/mp4");
-        const buf = streamChunksRef.current;
-        if (!ok || !buf || buf.path !== path) break;
-        if (dataB64) {
-          const bin = atob(dataB64);
-          const arr = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-          buf.chunks.push(arr);
-          buf.loaded += arr.length;
-          buf.mimeType = mime;
-          setQuickLookStreamProgress({ loaded: buf.loaded, total });
-        }
-        if (eof || buf.loaded >= total) {
-          const blob = new Blob(buf.chunks as BlobPart[], { type: buf.mimeType });
-          const url = URL.createObjectURL(blob);
-          setQuickLookStreamUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return url;
-          });
-        } else {
-          void sendMessage("files.stream_req", { path, offset: offset + (dataB64 ? Math.floor((dataB64.length * 3) / 4) : 262144), length: 262144 });
+        const err = typeof payload.error === "string" ? payload.error : null;
+        if (reqId && isTauriRuntime()) {
+          void invoke("media_proxy_fulfill", {
+            reqId,
+            dataB64,
+            totalBytes: total,
+            mimeType: mime,
+            ok,
+            error: err,
+          }).catch(() => {});
+          const sess = activeStreamSessionRef.current;
+          if (sess) {
+            const now = performance.now();
+            if (ok && dataB64) {
+              const approxBytes = Math.floor((dataB64.length * 3) / 4);
+              if (sess.firstByteAt == null) sess.firstByteAt = now;
+              sess.bytesReceived += approxBytes;
+              sess.chunkCount += 1;
+              if (total > 0) sess.totalBytes = total;
+              const elapsedSec = Math.max(0.05, (now - sess.startedAt) / 1000);
+              setStreamDiagnostics({
+                sessionId: sess.sessionId,
+                state: "Receiving video data",
+                bytesReceived: sess.bytesReceived,
+                totalBytes: sess.totalBytes,
+                chunkCount: sess.chunkCount,
+                rateBps: Math.round(sess.bytesReceived / elapsedSec),
+                ttfbMs: Math.round((sess.firstByteAt ?? now) - sess.startedAt),
+              });
+            } else if (!ok) {
+              setStreamDiagnostics((prev) =>
+                prev ? { ...prev, state: "Failed", error: err ?? "Stream error" } : null,
+              );
+            }
+          }
         }
         break;
       }
@@ -1033,7 +1116,7 @@ export function App() {
 
         const primaryDevice = pairedDevices[0];
         try {
-          const readyUsb = adbDevices.find((d) => d.state === "device");
+          const readyUsb = adbDevices.find((d) => d.state === "device" && isPhysicalUsbSerial(d.serial));
           if (readyUsb) {
             await desktopApi.connectUsbBridge(readyUsb.serial);
             return;
@@ -1134,7 +1217,7 @@ export function App() {
     if (!isTauriRuntime() || !identity || !settings.signalingUrl.trim()) return;
     if (!settings.autoReconnect || manualDisconnectRef.current || remoteConnecting) return;
     if (transportMode !== "disconnected") return;
-    const hasReadyUsb = adbDevices.some((d) => d.state === "device");
+    const hasReadyUsb = adbDevices.some((d) => d.state === "device" && isPhysicalUsbSerial(d.serial));
     if (hasReadyUsb || lanDevices.length > 0) return;
 
     const onlinePeer = pairedDevices.find((d) => !d.revoked && remotePeerOnline[d.deviceId]);
@@ -1506,7 +1589,7 @@ export function App() {
         scrcpyStatus={scrcpyStatus}
         mirrorPresentedFps={decodedMetrics?.renderedFps ?? null}
         mirrorHasPresentedFrame={Boolean(decodedMetrics?.hasFirstFrame)}
-        adbConnected={adbDevices.some((d) => d.state === "device")}
+        adbConnected={adbDevices.some((d) => d.state === "device" && isPhysicalUsbSerial(d.serial))}
         unreadNotifications={notifications.length}
         activeTransfers={transfers.filter((t) => t.status === "active").length}
         onEmergencyDisconnect={handleEmergencyDisconnect}
@@ -1593,7 +1676,7 @@ export function App() {
                 {telemetry.batteryPercent}%{telemetry.isCharging ? " ⚡" : ""}
               </span>
             )}
-            {adbDevices.some((d) => d.state === "device") && (
+            {adbDevices.some((d) => d.state === "device" && isPhysicalUsbSerial(d.serial)) && (
               <span className="pill ok">USB Ready</span>
             )}
             {scrcpyStatus?.running && (
@@ -1818,14 +1901,15 @@ export function App() {
                 void sendMessage("files.thumbnail_req", { path: entry.path });
               }}
               onPreview={(entry) => {
+                if (activeStreamSessionRef.current) {
+                  void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                  activeStreamSessionRef.current = null;
+                }
                 setQuickLookEntry(entry);
                 setQuickLookPreview(null);
                 setQuickLookLoading(true);
-                setQuickLookStreamUrl((prev) => {
-                  if (prev) URL.revokeObjectURL(prev);
-                  return null;
-                });
-                setQuickLookStreamProgress(null);
+                setQuickLookStreamUrl(null);
+                setStreamDiagnostics(null);
                 void sendMessage("files.preview_req", { path: entry.path });
               }}
               onNavigate={(path) => {
@@ -1887,7 +1971,7 @@ export function App() {
               preview={quickLookPreview}
               loading={quickLookLoading}
               streamUrl={quickLookStreamUrl}
-              streamProgress={quickLookStreamProgress}
+              streamDiagnostics={streamDiagnostics}
               hasPrev={fileEntries.findIndex((f) => f.path === quickLookEntry.path && !f.isDirectory) > 0}
               hasNext={
                 (() => {
@@ -1897,26 +1981,62 @@ export function App() {
                 })()
               }
               onClose={() => {
+                if (activeStreamSessionRef.current) {
+                  void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                  activeStreamSessionRef.current = null;
+                }
                 setQuickLookEntry(null);
                 setQuickLookPreview(null);
-                streamChunksRef.current = null;
-                setQuickLookStreamUrl((prev) => {
-                  if (prev) URL.revokeObjectURL(prev);
-                  return null;
-                });
+                setQuickLookStreamUrl(null);
+                setStreamDiagnostics(null);
+              }}
+              onRetry={() => {
+                if (!quickLookEntry) return;
+                if (activeStreamSessionRef.current) {
+                  void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                  activeStreamSessionRef.current = null;
+                }
+                setQuickLookStreamUrl(null);
+                setStreamDiagnostics(null);
+                setQuickLookLoading(true);
+                if (quickLookEntry.path.startsWith("content://")) {
+                  void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+                    path: quickLookEntry.path,
+                    mimeType: quickLookEntry.mimeType || "video/mp4",
+                    totalBytes: quickLookEntry.sizeBytes,
+                  }).then(({ sessionId, url }) => {
+                    activeStreamSessionRef.current = {
+                      sessionId,
+                      path: quickLookEntry.path,
+                      startedAt: performance.now(),
+                      firstByteAt: null,
+                      bytesReceived: 0,
+                      totalBytes: quickLookEntry.sizeBytes,
+                      chunkCount: 0,
+                    };
+                    setQuickLookPreview({ ok: true, kind: "video", path: quickLookEntry.path, name: quickLookEntry.name, mimeType: quickLookEntry.mimeType, sizeBytes: quickLookEntry.sizeBytes });
+                    setQuickLookLoading(false);
+                    setStreamDiagnostics({ sessionId, state: "Requesting video", bytesReceived: 0, totalBytes: quickLookEntry.sizeBytes, chunkCount: 0, rateBps: 0, ttfbMs: null });
+                    setQuickLookStreamUrl(url);
+                  });
+                } else {
+                  void sendMessage("files.preview_req", { path: quickLookEntry.path });
+                }
               }}
               onPrev={() => {
                 const filesOnly = fileEntries.filter((f) => !f.isDirectory);
                 const idx = filesOnly.findIndex((f) => f.path === quickLookEntry.path);
                 const prevEntry = idx > 0 ? filesOnly[idx - 1] : undefined;
                 if (prevEntry) {
+                  if (activeStreamSessionRef.current) {
+                    void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                    activeStreamSessionRef.current = null;
+                  }
                   setQuickLookEntry(prevEntry);
                   setQuickLookPreview(null);
                   setQuickLookLoading(true);
-                  setQuickLookStreamUrl((prev) => {
-                    if (prev) URL.revokeObjectURL(prev);
-                    return null;
-                  });
+                  setQuickLookStreamUrl(null);
+                  setStreamDiagnostics(null);
                   void sendMessage("files.preview_req", { path: prevEntry.path });
                 }
               }}
@@ -1925,13 +2045,15 @@ export function App() {
                 const idx = filesOnly.findIndex((f) => f.path === quickLookEntry.path);
                 const nextEntry = idx >= 0 && idx < filesOnly.length - 1 ? filesOnly[idx + 1] : undefined;
                 if (nextEntry) {
+                  if (activeStreamSessionRef.current) {
+                    void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                    activeStreamSessionRef.current = null;
+                  }
                   setQuickLookEntry(nextEntry);
                   setQuickLookPreview(null);
                   setQuickLookLoading(true);
-                  setQuickLookStreamUrl((prev) => {
-                    if (prev) URL.revokeObjectURL(prev);
-                    return null;
-                  });
+                  setQuickLookStreamUrl(null);
+                  setStreamDiagnostics(null);
                   void sendMessage("files.preview_req", { path: nextEntry.path });
                 }
               }}
@@ -1953,6 +2075,58 @@ export function App() {
                   mimeType: item.mimeType,
                 })
               }
+              onOpenStreamPlayer={(item) => {
+                const entry: FileEntry = {
+                  id: item.id,
+                  name: item.name,
+                  path: item.contentUri,
+                  parentPath: "/",
+                  isDirectory: false,
+                  sizeBytes: item.sizeBytes,
+                  mimeType: item.mimeType || "video/mp4",
+                  modifiedAt: item.takenAt,
+                };
+                if (activeStreamSessionRef.current) {
+                  void invoke("media_proxy_close", { sessionId: activeStreamSessionRef.current.sessionId }).catch(() => {});
+                  activeStreamSessionRef.current = null;
+                }
+                setQuickLookEntry(entry);
+                setQuickLookPreview({
+                  ok: true,
+                  kind: "video",
+                  path: item.contentUri,
+                  name: item.name,
+                  mimeType: item.mimeType || "video/mp4",
+                  sizeBytes: item.sizeBytes,
+                });
+                setQuickLookLoading(false);
+                setQuickLookStreamUrl(null);
+                void invoke<{ sessionId: string; url: string }>("media_proxy_open", {
+                  path: item.contentUri,
+                  mimeType: item.mimeType || "video/mp4",
+                  totalBytes: item.sizeBytes,
+                }).then(({ sessionId, url }) => {
+                  activeStreamSessionRef.current = {
+                    sessionId,
+                    path: item.contentUri,
+                    startedAt: performance.now(),
+                    firstByteAt: null,
+                    bytesReceived: 0,
+                    totalBytes: item.sizeBytes,
+                    chunkCount: 0,
+                  };
+                  setStreamDiagnostics({
+                    sessionId,
+                    state: "Requesting video",
+                    bytesReceived: 0,
+                    totalBytes: item.sizeBytes,
+                    chunkCount: 0,
+                    rateBps: 0,
+                    ttfbMs: null,
+                  });
+                  setQuickLookStreamUrl(url);
+                });
+              }}
               onDownloadMedia={(item) =>
                 handleDownloadFile({
                   id: item.id,

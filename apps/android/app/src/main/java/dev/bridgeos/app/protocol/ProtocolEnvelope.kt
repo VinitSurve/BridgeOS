@@ -18,6 +18,9 @@ object ProtocolConstants {
     val DATA_HEAVY_TYPES = setOf(
         "files.transfer_chunk",
         "files.list_res",
+        "files.thumbnail_res",
+        "files.preview_res",
+        "files.stream_res",
         "media.gallery_res",
         "media.preview_res",
         "contacts.list_res",

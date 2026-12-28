@@ -354,43 +354,48 @@ export function HomePage({
                 <div style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>Fastest · Direct link</div>
               </div>
             </div>
-            {adbDevices.length === 0 ? (
-              <div
-                style={{
-                  fontSize: 14.5,
-                  color: "var(--apple-label-2)",
-                  lineHeight: 1.45,
-                  padding: "14px 16px",
-                  borderRadius: 12,
-                  background: "var(--bg-elevated)",
-                  marginTop: "auto",
-                }}
-              >
-                Plug in your phone with a USB cable to connect automatically.
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: "auto" }}>
-                {adbDevices.map((d) => (
-                  <div key={d.serial} className="connection-device-box" style={{ marginTop: 0 }}>
-                    <div className="connection-device-meta">
-                      <span className="connection-device-name">{d.model ?? "Android Device"}</span>
-                      <span className={`pill ${d.state === "device" ? "ok" : "warn"}`}>
-                        {d.state === "device" ? "Ready" : d.state}
-                      </span>
+            {(() => {
+              const physicalUsb = adbDevices.filter(
+                (d) => !d.serial.includes("_adb-tls-") && !/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(d.serial),
+              );
+              return physicalUsb.length === 0 ? (
+                <div
+                  style={{
+                    fontSize: 14.5,
+                    color: "var(--apple-label-2)",
+                    lineHeight: 1.45,
+                    padding: "14px 16px",
+                    borderRadius: 12,
+                    background: "var(--bg-elevated)",
+                    marginTop: "auto",
+                  }}
+                >
+                  Plug in your phone with a USB cable to connect automatically.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: "auto" }}>
+                  {physicalUsb.map((d) => (
+                    <div key={d.serial} className="connection-device-box" style={{ marginTop: 0 }}>
+                      <div className="connection-device-meta">
+                        <span className="connection-device-name">{d.model ?? "Android Device"}</span>
+                        <span className={`pill ${d.state === "device" ? "ok" : "warn"}`}>
+                          {d.state === "device" ? "Ready" : d.state}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ width: "100%" }}
+                        disabled={d.state !== "device"}
+                        onClick={() => onConnectUsb(d.serial)}
+                      >
+                        Connect USB
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ width: "100%" }}
-                      disabled={d.state !== "device"}
-                      onClick={() => onConnectUsb(d.serial)}
-                    >
-                      Connect USB
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+                  ))}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Local Wi-Fi */}

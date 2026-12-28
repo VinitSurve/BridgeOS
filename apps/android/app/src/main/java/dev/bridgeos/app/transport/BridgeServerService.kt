@@ -1438,10 +1438,13 @@ class BridgeServerService : Service() {
             }
             "files.stream_req" -> {
                 val path = p.optString("path", "")
+                val reqId = p.optString("reqId", "")
                 val offset = p.optLong("offset", 0L)
                 val length = p.optInt("length", 256 * 1024)
                 mediaIoScope.launch {
-                    sendSignedToActiveMac("files.stream_res", storageProvider.readFileStreamChunk(path, offset, length))
+                    val res = storageProvider.readFileStreamChunk(path, offset, length, reqId)
+                    Log.i(TAG, "[STREAM] reqId=$reqId path=$path offset=$offset len=${res.optInt("length", 0)} total=${res.optLong("totalBytes", 0)} ok=${res.optBoolean("ok", false)}")
+                    sendSignedToActiveMac("files.stream_res", res)
                 }
             }
             "files.mkdir_req" -> {

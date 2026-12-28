@@ -18,6 +18,9 @@ export const MAX_WEBRTC_DC_FRAGMENT_BYTES = 56 * 1024;
 const DATA_HEAVY_MESSAGE_TYPES = new Set<string>([
   "files.transfer_chunk",
   "files.list_res",
+  "files.thumbnail_res",
+  "files.preview_res",
+  "files.stream_res",
   "media.gallery_res",
   "media.preview_res",
   "contacts.list_res",
