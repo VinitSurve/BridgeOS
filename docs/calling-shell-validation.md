@@ -17,8 +17,8 @@ Reference Investigated: **NectarLink** (`thtbee/nectarlink`, GPL-3.0 — archite
 | **Non-Cellular `uid=2000` PCM Loopback (`--mic-loopback`)** | **PASSED** | 4 s diagnostic (silent output track, no audio stored): `reads=198`, `nonZero=196`, `maxPeak=1995`, `rms=-47.4 to -48.8 dBFS`, `writes=198`, `writeErrs=0`, `underruns=0`, `recSession=59265` (`15:22011119TI`), `trkSession=59273` (`2:22011119TI`) |
 | **Real SIM `MODE_IN_CALL` API Initialization** | **PASSED** | `task-3558` (`2026-12-28 15:07:06`): `uplinkInit=OK state=1 session=59377 routed=18:22011119TI` (`TYPE_TELEPHONY` TX) and `downlink=REDIRECTED state=1 session=59385 routed=18:22011119TI` (`TYPE_TELEPHONY` RX). |
 | **Real SIM Downlink Verification** | **PASSED** | Live incoming cellular SIM call (`task-3558`, >85 s): `reads=4227`, `readErrs=0`, `samples=1352640`, `nonZero=3840`, steady `16 kHz / 20 ms`, speech peaks up to **`17925` (`-13.2 dBFS`)**, pauses `-88.4 to -99.3 dBFS`, `routed=18:22011119TI`. **Zero audio stored, zero uplink injected.** |
-| **Real SIM Uplink Verification** | **NOT RUN** | Requires explicit user authorization (`--uplink-live --confirm-uplink`). |
-| **Full-Duplex Live Verification** | **NOT RUN** | Cannot be marked complete until an external caller confirms hearing Mac mic while Mac simultaneously receives caller voice. |
+| **Real SIM Uplink Verification** | **PASSED** | Live 10 s `BRCA v1.1` test (`968ee3a`, `mCallState=2`, consenting external caller): `txSent=499`, **`txDrop=0`**, `txErrs=0`; **external caller independently confirmed hearing the MacBook microphone.** |
+| **Full-Duplex Live Verification** | **PASSED** | Both parties confirmed simultaneous bidirectional real-SIM cellular call audio (`Redmi 10 Prime Android 13 / MIUI 14` ↔ `MacBook Air M5 macOS 27.2.1`): `txSent=499 txDrop=0 txErrs=0`, `rxFrames=515 rxNonZero=284 rxDrop=2 rxSeqGaps=0 rxMaxPeak=30553`. |
 
 ---
 
@@ -93,7 +93,7 @@ VOICE_CALL=OK(state=1)
     - Duration: ~`88.7 s` (`4,433 × 20 ms`), `rxDrop=67` (`1.51%` bounded 8-frame queue drop-oldest backpressure), **`rxSeqGaps=0`**, peak **`29,747`** (`~-0.8 dBFS`). Zero Mac mic audio sent (`txSent=0`), zero uplink writes, zero PCM stored.
     - Cleanup: Verified `ANDROID_NONE_RUNNING` and `MAC_NONE_RUNNING`.
     - Playback underrun counter is **not yet instrumented** on `AVAudioPlayerNode` (`NOT REPORTED`).
-  - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** **`EXECUTED — AWAITING CALLER AUDIBILITY CONFIRMATION` (`2026-12-28`)**
+  - **Phase D (`--live-duplex --confirm-uplink`, consenting real SIM UL):** **`PASSED` (EXTERNAL CALLER CONFIRMED HEARING MAC MIC, `2026-12-28`)**
     - Pre-flight: `124c3bf00603` connected, `mCallState=2` (active SIM call), interactive `YES` + `--confirm-uplink`.
     - Mac client (`mac_brca_client --live-duplex --confirm-uplink --duration 10`):
       - `[LIVE-DUPLEX] AUTH_OK pingRttMs=362 micTx=true speakerRx=true`
@@ -101,8 +101,29 @@ VOICE_CALL=OK(state=1)
     - Stopped cleanly right after 10 s; verified `ANDROID_NONE_RUNNING` and `MAC_NONE_RUNNING`.
     - **NOT yet claimed as caller-audible uplink success** until the external caller explicitly confirms hearing the spoken phrase from the MacBook microphone.
     - *(Note: `sleep 300` subshell inside `run-brca-test.sh` kept the host background task open until cancelled, and temp helper log was removed on EXIT trap before final `[BRCA:CALL] DONE` lines were printed to stdout.)*
-  - **Phase E (Simultaneous full-duplex + caller confirmation):** **`PENDING CALLER CONFIRMATION`** — do **not** describe as full-duplex until the external caller confirms hearing the Mac microphone.
-- **Live SIM Uplink & Full-Duplex:** Still **`NOT RUN`** — requires explicit user confirmation during a real consenting call.
+  - **Phase E (Lifecycle Hardening & Automated Verification, `2026-12-28`):**
+    - Removed `sleep 300` stdin subshell from `run-brca-test.sh`; runner waits for actual helper completion and always prints `[BRCA` summary lines before deleting temp logs (`EXIT/INT/TERM` trap).
+    - Added complete helper telemetry (`DL_OK`/`UL_OK` routed devices, `audioMode` transitions, `dlReads`, `dlSent`, `dlErrs`, `dlDrop`, `ulWrites`, `ulErrs`, `ulDrop`, `ulQueuePeak`, `seqGaps`, `underruns`, `reason`).
+    - **Automated / Non-Cellular Tests Executed (`task-3695`, 21 s total, zero hangs):**
+      - `--auth-fail-test`: **`PASSED`** (`mac_rc=3`, helper logged `SecurityException: HMAC authentication failed`).
+      - `--synthetic-test`: **`PASSED`** (`sent=100 echoed=100 seqOrDataMismatch=0 pingRttMs=2 maxFrameRttMs=6`).
+      - `--phase-a`: **`PASSED`** (`txSent=149 txDrop=0 txErrs=0`, helper `ulFrames=149 nonZero=143 maxPeak=313 seqGaps=0 maxTransitMs=0`).
+      - `--phase-b`: **`PASSED`** (`rxFrames=99 rxNonZero=99 rxDrop=0 rxSeqGaps=0 rxMaxPeak=4000`, helper `dlSent=100`).
+      - `--phase-c` (idle `MODE_NORMAL`): **`PASSED`** (`reason=no_active_call`, `resources released cleanly.`).
+      - Stale process audit: `ANDROID_NONE_RUNNING`, `MAC_NONE_RUNNING`.
+      - Consent gate (`--live-duplex` without `--confirm-uplink`): **`PASSED`** (`rc=4`).
+      - `@bridgeos/desktop` (`typecheck` + `vitest run`): **`18 / 18 passed`**.
+    - **Manual Real-SIM Lifecycle Tests Still Required (`NOT RUN`):**
+      1. Active call ends naturally during live-duplex streaming (`reason=mode_left_in_call`).
+      2. USB cable unplugged during active call (`dl_transport_io_error` / clean release).
+      3. Mac audio output/input device unplugged or switched mid-call.
+      4. Unexpected Android helper termination mid-call.
+      5. Multi-call back-to-back session stability & locked-screen repeat.
+    - **Known Limitations & Compatibility:**
+      - `UID 2000` (`com.android.shell`) + `CALL_AUDIO_INTERCEPTION` requires one-time ADB/Wireless Debugging launch per reboot and relies on Android 13+ hidden/System `AudioManager` APIs whose HAL behavior varies by OEM.
+      - Verified on **Redmi 10 Prime (`22011119TI`, Android 13 / MIUI 14)** + **MacBook Air M5 (`macOS 27.2.1`)**.
+      - `AVAudioPlayerNode` underrun count is not yet instrumented on macOS.
+      - Remote cross-network (`mobile data ↔ Wi-Fi`) cellular call audio requires wiring `BRCA` frames into BridgeOS's authenticated WebRTC audio transport.
 
 ### Passive Live Call Probe Timeout Log (`task-3515`)
 ```
