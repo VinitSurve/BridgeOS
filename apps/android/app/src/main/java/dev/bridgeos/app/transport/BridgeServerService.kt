@@ -1117,6 +1117,7 @@ class BridgeServerService : Service() {
             if (activeClientSocket == conn) {
                 activeClientSocket = null
                 BridgeAccessibilityService.remoteSessionAuthorized = false
+                directMediaServer.revokeAll()
                 h264Streamer.stop("USB/LAN socket closed ($code)")
                 mirrorManager.stopScreenCapture()
                 Log.i(TAG, "[TRANSPORT] Active WebSocket closed code=$code")

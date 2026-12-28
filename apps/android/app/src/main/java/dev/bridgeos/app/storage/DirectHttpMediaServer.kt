@@ -1,6 +1,5 @@
 package dev.bridgeos.app.storage
 
-import android.util.Log
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -18,9 +17,16 @@ import java.util.concurrent.Executors
  * issued only over an active, mutually ECDSA-authenticated BridgeOS session.
  */
 class DirectHttpMediaServer(
-    private val storageProvider: StorageMediaProvider,
+    private val openDescriptor: (String) -> StorageMediaProvider.MediaStreamDescriptor?,
     val port: Int = 28185,
 ) {
+    constructor(storageProvider: StorageMediaProvider, port: Int = 28185) : this(
+        storageProvider::openMediaStreamDescriptor,
+        port,
+    )
+
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: port
     data class TokenGrant(
         val path: String,
         val expiresAtMs: Long,
@@ -42,10 +48,10 @@ class DirectHttpMediaServer(
             serverSocket = ss
             running = true
             pool.execute { acceptLoop(ss) }
-            Log.i(TAG, "DirectHttpMediaServer listening on :$port")
+            runCatching { android.util.Log.i(TAG, "DirectHttpMediaServer listening on :$port") }
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to start DirectHttpMediaServer on :$port: ${e.message}")
+            runCatching { android.util.Log.w(TAG, "Failed to start DirectHttpMediaServer on :$port: ${e.message}") }
             false
         }
     }
@@ -106,6 +112,11 @@ class DirectHttpMediaServer(
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             try {
+                val remoteAddr = sock.inetAddress
+                if (remoteAddr != null && !remoteAddr.isLoopbackAddress && !remoteAddr.isSiteLocalAddress) {
+                    sock.getOutputStream().write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    return
+                }
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
                 val out: OutputStream = sock.getOutputStream()
                 val reqLine = reader.readLine() ?: return
@@ -140,7 +151,7 @@ class DirectHttpMediaServer(
                     return
                 }
 
-                val desc = storageProvider.openMediaStreamDescriptor(grant.path)
+                val desc = openDescriptor(grant.path)
                 if (desc == null) {
                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                     return
