@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type {
   ActiveCallStatus,
+  CallAudioBridgeStatus,
   CallAudioRoute,
   CallLogEntry,
   ContactRecord,
@@ -36,11 +37,13 @@ interface PhonePageProps {
   transportMode: TransportMode;
   contacts: ContactRecord[];
   activeCall: ActiveCallStatus | null;
+  callAudioBridge?: CallAudioBridgeStatus | null;
   callActionFeedback?: string;
   voipActive: boolean;
   onRefreshContacts: () => void;
   onRefreshCallStatus: () => void;
   onToggleVoip: (enable: boolean) => void;
+  onCallAudioAction?: (action: "start_passive" | "start_duplex" | "stop") => void;
   onCallAction: (action: {
     type: "dial" | "answer" | "reject" | "end" | "mute" | "unmute" | "audio_route";
     number?: string;
@@ -68,11 +71,13 @@ export function PhonePage({
   transportMode,
   contacts,
   activeCall,
+  callAudioBridge,
   callActionFeedback,
   voipActive,
   onRefreshContacts,
   onRefreshCallStatus,
   onToggleVoip,
+  onCallAudioAction,
   onCallAction,
 }: PhonePageProps) {
   const [dialInput, setDialInput] = useState("");
@@ -213,6 +218,54 @@ export function PhonePage({
               )}
             </div>
           </div>
+
+          {onCallAudioAction && (
+            <div
+              style={{
+                marginTop: 14,
+                paddingTop: 14,
+                borderTop: "1px solid var(--apple-sep)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="pill ok">Cellular Call Connected</span>
+                <span className={`pill ${callAudioBridge?.state === "active" ? "ok" : ""}`}>
+                  {callAudioBridge?.state === "active" ? "Audio Bridge Connected" : "Audio Bridge Disconnected"}
+                </span>
+                {callAudioBridge?.speakerReceiving && <span className="pill accent">Speaker Receiving</span>}
+                {callAudioBridge?.micTransmitting && <span className="pill warn">Mic Transmitting</span>}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {callAudioBridge?.state !== "active" ? (
+                  <>
+                    <button type="button" className="btn" onClick={() => onCallAudioAction("start_passive")}>
+                      <Volume2 size={15} /> Listen on Mac
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        if (window.confirm("Enable Mac microphone transmission into this active cellular call? (Experimental UID 2000 mode)")) {
+                          onCallAudioAction("start_duplex");
+                        }
+                      }}
+                    >
+                      <Mic size={15} /> Enable Mac Mic
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="btn btn-danger" onClick={() => onCallAudioAction("stop")}>
+                    <PhoneOff size={15} /> Disconnect Audio Bridge
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

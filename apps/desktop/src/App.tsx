@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { ReplayGuard, randomNonceB64, verifySignature } from "@bridgeos/crypto";
 import {
   MAX_CLIPBOARD_BYTES,
@@ -12,6 +13,7 @@ import type {
   ActiveCallStatus,
   AndroidNotificationItem,
   AuditLogEntry,
+  CallAudioBridgeStatus,
   CallAudioRoute,
   CallLogEntry,
   ClipboardItem,
@@ -95,6 +97,7 @@ export function App() {
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
   const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
+  const [callAudioBridge, setCallAudioBridge] = useState<CallAudioBridgeStatus | null>(null);
   const [smsThreads, setSmsThreads] = useState<SmsThread[]>([]);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, SmsMessage[]>>({});
   const [smsStatusNote, setSmsStatusNote] = useState<string | undefined>();
@@ -1517,6 +1520,24 @@ export function App() {
               transportMode={transportMode}
               contacts={contacts}
               activeCall={activeCall}
+              callAudioBridge={callAudioBridge}
+              onCallAudioAction={(action) => {
+                if (action === "stop") {
+                  invoke<CallAudioBridgeStatus>("call_audio_stop")
+                    .then((st: CallAudioBridgeStatus) => setCallAudioBridge(st))
+                    .catch((e: unknown) => setCallActionFeedback(String(e)));
+                  return;
+                }
+                const mode = action === "start_duplex" ? "live-duplex" : "passive";
+                const confirmUplink = action === "start_duplex";
+                invoke<CallAudioBridgeStatus>("call_audio_start", {
+                  mode,
+                  confirmUplink,
+                  serial: adbDevices[0]?.serial ?? null,
+                })
+                  .then((st: CallAudioBridgeStatus) => setCallAudioBridge(st))
+                  .catch((e: unknown) => setCallActionFeedback(String(e)));
+              }}
               {...(callActionFeedback ? { callActionFeedback } : {})}
               voipActive={voipActive}
               onRefreshContacts={() => sendMessage("contacts.list_req", {})}

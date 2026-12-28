@@ -79,6 +79,10 @@ export const MessageTypeSchema = z.enum([
   "calls.status",
   "calls.action_req",
   "calls.action_res",
+  "calls.audio_bridge_req",
+  "calls.audio_bridge_res",
+  "calls.audio_bridge_status",
+  "calls.audio_frame",
   // Remote Mirroring & Input
   "mirror.start_req",
   "mirror.stop_req",

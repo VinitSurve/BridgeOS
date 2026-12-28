@@ -199,6 +199,30 @@ export interface ActiveCallStatus {
   cellularAudioNote: string;
 }
 
+export type CallAudioBridgeState =
+  | "idle"
+  | "starting"
+  | "active"
+  | "muted"
+  | "error"
+  | "unavailable";
+
+export interface CallAudioBridgeStatus {
+  state: CallAudioBridgeState;
+  mode: "passive" | "live-duplex";
+  transport: "adb_brca" | "webrtc_pcm" | "none";
+  micTransmitting: boolean;
+  speakerReceiving: boolean;
+  txSent: number;
+  rxFrames: number;
+  txDrop: number;
+  rxDrop: number;
+  seqGaps: number;
+  pingRttMs?: number;
+  reason?: string;
+  experimentalElevatedMode: boolean;
+}
+
 export interface RemoteIceDiagnostics {
   iceConnectionState: string;
   connectionState: string;

@@ -33,6 +33,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.bridgeos.app.clipboard.ClipboardSyncManager
 import dev.bridgeos.app.comms.BridgeInCallService
+import dev.bridgeos.app.comms.CallAudioBridgeManager
 import dev.bridgeos.app.comms.ContactsSmsProvider
 import dev.bridgeos.app.crypto.CryptoManager
 import dev.bridgeos.app.crypto.CryptoUtils
@@ -144,6 +145,11 @@ class BridgeServerService : Service() {
         private set
     lateinit var commsProvider: ContactsSmsProvider
         private set
+    private val callAudioBridge by lazy {
+        CallAudioBridgeManager { msgType, payload ->
+            sendSignedToActiveMac(msgType, payload)
+        }
+    }
     lateinit var clipboardSync: ClipboardSyncManager
         private set
     lateinit var mirrorManager: RemoteMirrorManager
@@ -1548,6 +1554,27 @@ class BridgeServerService : Service() {
             }
             "calls.status_req" -> {
                 emitCurrentCallStatus()
+            }
+            "calls.audio_bridge_req" -> {
+                val action = p.optString("action", "stop")
+                val mode = p.optString("mode", "passive")
+                val token = p.optString("token", "")
+                val port = p.optInt("port", 28199)
+                val confirmUplink = p.optBoolean("confirmUplink", false)
+                val res = when (action) {
+                    "start" -> callAudioBridge.start(port = port, token = token, mode = mode, confirmUplink = confirmUplink)
+                    "mute" -> { callAudioBridge.setMuted(true); JSONObject().put("ok", true) }
+                    "unmute" -> { callAudioBridge.setMuted(false); JSONObject().put("ok", true) }
+                    else -> { callAudioBridge.stop("user_stopped"); JSONObject().put("ok", true) }
+                }
+                sendSignedToActiveMac("calls.audio_bridge_res", res)
+            }
+            "calls.audio_frame" -> {
+                callAudioBridge.pushUplinkFrame(
+                    seq = p.optInt("seq", 0),
+                    tsMs = p.optLong("tsMs", 0L),
+                    pcmB64 = p.optString("pcmB64", ""),
+                )
             }
             "calls.action_req" -> {
                 val actionType = p.optString("type")
