@@ -40,3 +40,4 @@ Thumbs.db
 coverage/
 .vitest-cache/
 screenshots/
+tools/call-audio-probe/build*/

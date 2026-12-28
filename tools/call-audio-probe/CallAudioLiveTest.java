@@ -19,19 +19,29 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
  * Independent BridgeOS diagnostic helper for Android 13+ shell-tier audio (uid 2000).
  *
- * Modes (NO audio content is ever saved or retained):
+ * SECURITY NOTE: UID 2000 and hidden/System AudioManager APIs are an experimental
+ * elevated mode, NOT normal public Android application APIs. No arbitrary shell
+ * execution is implemented. No audio content is ever saved or retained.
+ *
+ * Modes:
  * - --mic-loopback : Non-cellular diagnostic testing uid=2000 AudioRecord(MIC) +
  *                    AudioTrack(USAGE_MEDIA) with silent track writes (measures RMS/peak,
  *                    routed devices, audio session IDs, underrun counts, errors).
- * - --watch-call   : Passive listener waiting for MODE_IN_CALL. Tests initializing
- *                    CALL_AUDIO_INTERCEPTION downlink/uplink APIs and collects downlink
- *                    RMS/peak & session metrics. NEVER injects uplink audio.
- * - --uplink-live  : Explicit opt-in only. Pipes stdin 16 kHz mono 16-bit PCM into
- *                    getCallUplinkInjectionAudioTrack during an active call.
+ * - --watch-call   : DEFAULT PASSIVE MODE. Waits for MODE_IN_CALL, tests initializing
+ *                    CALL_AUDIO_INTERCEPTION downlink/uplink APIs, logs timestamps,
+ *                    audio mode transitions, sample counts & RMS/peak levels.
+ *                    Distinguishes API failure vs silence-only vs live signal.
+ *                    NEVER injects uplink audio.
+ * - --uplink-live  : Explicit opt-in ONLY. Also requires --confirm-uplink. Pipes stdin
+ *                    16 kHz mono 16-bit PCM into getCallUplinkInjectionAudioTrack during
+ *                    an active call only after explicit user confirmation.
  */
 public final class CallAudioLiveTest {
     private static final String SHELL_PKG = "com.android.shell";
@@ -72,6 +82,22 @@ public final class CallAudioLiveTest {
             return AudioManager.class.getMethod(name, types).invoke(am, args);
         } catch (InvocationTargetException e) {
             throw e.getCause() != null ? e.getCause() : e;
+        }
+    }
+
+    private static String ts() {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+    }
+
+    private static String modeName(int mode) {
+        switch (mode) {
+            case AudioManager.MODE_NORMAL: return "MODE_NORMAL(0)";
+            case AudioManager.MODE_RINGTONE: return "MODE_RINGTONE(1)";
+            case AudioManager.MODE_IN_CALL: return "MODE_IN_CALL(2)";
+            case AudioManager.MODE_IN_COMMUNICATION: return "MODE_IN_COMMUNICATION(3)";
+            case 4: return "MODE_CALL_SCREENING(4)";
+            case 5: return "MODE_CALL_REDIRECT(5)";
+            default: return "MODE(" + mode + ")";
         }
     }
 
@@ -222,14 +248,21 @@ public final class CallAudioLiveTest {
         boolean loopback = false;
         boolean watchOnly = true;
         boolean uplinkLive = false;
+        boolean confirmUplink = false;
         int waitSec = 60;
         for (int i = 0; i < args.length; i++) {
             if ("--mic-loopback".equals(args[i])) loopback = true;
             else if ("--watch-call".equals(args[i])) { watchOnly = true; uplinkLive = false; }
             else if ("--uplink-live".equals(args[i])) { watchOnly = false; uplinkLive = true; }
+            else if ("--confirm-uplink".equals(args[i])) { confirmUplink = true; }
             else if ("--wait".equals(args[i]) && i + 1 < args.length) {
                 waitSec = Integer.parseInt(args[++i]);
             }
+        }
+
+        if (uplinkLive && !confirmUplink) {
+            log.println("[" + ts() + "] [REFUSED] --uplink-live requires explicit --confirm-uplink consent flag. Zero audio transmitted.");
+            System.exit(4);
         }
 
         try {
@@ -250,24 +283,34 @@ public final class CallAudioLiveTest {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .build();
 
-            log.println("[POC] uid=" + android.os.Process.myUid() + " sdk=" + Build.VERSION.SDK_INT
-                + " model=" + Build.MODEL + " mode=" + am.getMode());
+            log.println("[" + ts() + "] [POC] uid=" + android.os.Process.myUid() + " sdk=" + Build.VERSION.SDK_INT
+                + " model=" + Build.MODEL + " mode=" + modeName(am.getMode()));
 
             if (loopback) {
                 runMicLoopback(am, ctx, fmtIn, fmtOut, log);
                 return;
             }
 
-            log.println("[CALL] passive=" + watchOnly + " uplinkLive=" + uplinkLive
+            log.println("[" + ts() + "] [CALL] passive=" + watchOnly + " uplinkLive=" + uplinkLive
                 + " waiting for MODE_IN_CALL (up to " + waitSec + "s)...");
             long deadline = System.currentTimeMillis() + (waitSec * 1000L);
+            int lastMode = am.getMode();
             while (am.getMode() != AudioManager.MODE_IN_CALL && System.currentTimeMillis() < deadline) {
+                int nowMode = am.getMode();
+                if (nowMode != lastMode) {
+                    log.println("[" + ts() + "] [CALL] audioMode transition: " + modeName(lastMode) + " -> " + modeName(nowMode));
+                    lastMode = nowMode;
+                }
                 Thread.sleep(250);
             }
             int mode = am.getMode();
-            log.println("[CALL] audioMode=" + mode);
+            if (mode != lastMode) {
+                log.println("[" + ts() + "] [CALL] audioMode transition: " + modeName(lastMode) + " -> " + modeName(mode));
+                lastMode = mode;
+            }
+            log.println("[" + ts() + "] [CALL] activeCheck audioMode=" + modeName(mode));
             if (mode != AudioManager.MODE_IN_CALL) {
-                log.println("[CALL] TIMEOUT: no MODE_IN_CALL detected within " + waitSec + "s");
+                log.println("[" + ts() + "] [CALL] TIMEOUT: no MODE_IN_CALL detected within " + waitSec + "s");
                 System.exit(2);
             }
 
@@ -276,111 +319,126 @@ public final class CallAudioLiveTest {
             try {
                 trk = (AudioTrack) invoke(am, "getCallUplinkInjectionAudioTrack",
                     new Class<?>[]{AudioFormat.class}, new Object[]{fmtOut});
-                log.println("[CALL] uplinkInit=OK state=" + trk.getState()
+                log.println("[" + ts() + "] [CALL] uplinkInit=OK state=" + trk.getState()
                     + " session=" + trk.getAudioSessionId()
                     + " routed=" + routedStr(trk.getRoutedDevice()));
             } catch (Throwable t) {
-                log.println("[CALL] uplinkInit=ERROR(" + t.getClass().getSimpleName() + ": " + t.getMessage() + ")");
+                log.println("[" + ts() + "] [CALL] uplinkInit=ERROR(" + t.getClass().getSimpleName() + ": " + t.getMessage() + ")");
             }
 
-            final AudioRecord rec = openDownlink(am, ctx, fmtIn, log);
-            if (rec == null) {
-                log.println("[CALL] ERROR: no downlink AudioRecord available");
-                if (trk != null) trk.release();
-                System.exit(3);
-            }
+            AudioRecord rec = null;
+            try {
+                rec = openDownlink(am, ctx, fmtIn, log);
+                if (rec == null) {
+                    log.println("[" + ts() + "] [CALL] DOWNLINK_STATUS=DOWNLINK_API_UNAVAILABLE");
+                    System.exit(3);
+                }
 
-            final boolean[] running = {true};
-            if (uplinkLive && trk != null && trk.getState() == AudioTrack.STATE_INITIALIZED) {
-                final AudioTrack activeTrk = trk;
-                activeTrk.play();
-                Thread ul = new Thread(() -> {
-                    byte[] buf = new byte[CHUNK_BYTES];
-                    long writes = 0, writeErrs = 0, nonZero = 0;
-                    int kept = 0;
-                    long lastLog = System.currentTimeMillis();
-                    try {
-                        InputStream in = System.in;
-                        while (running[0]) {
-                            int n = in.read(buf, kept, buf.length - kept);
-                            if (n < 0) break;
-                            int total = kept + n;
-                            int whole = total - (total % 2);
-                            if (whole > 0) {
-                                int w = activeTrk.write(buf, 0, whole, AudioTrack.WRITE_NON_BLOCKING);
-                                if (w > 0) writes++;
-                                else if (w < 0) writeErrs++;
-                                if (peakAbs(buf, whole) > 5) nonZero++;
-                                long now = System.currentTimeMillis();
-                                if (now - lastLog >= 1000) {
-                                    log.printf("[CALL:UL] writes=%d writeErrs=%d nonZero=%d underruns=%d peak=%d rms=%.1f dBFS routed=%s%n",
-                                        writes, writeErrs, nonZero, activeTrk.getUnderrunCount(),
-                                        peakAbs(buf, whole), rmsDbfs(buf, whole), routedStr(activeTrk.getRoutedDevice()));
-                                    lastLog = now;
+                final boolean[] running = {true};
+                if (uplinkLive && trk != null && trk.getState() == AudioTrack.STATE_INITIALIZED) {
+                    final AudioTrack activeTrk = trk;
+                    activeTrk.play();
+                    Thread ul = new Thread(() -> {
+                        byte[] buf = new byte[CHUNK_BYTES];
+                        long writes = 0, writeErrs = 0, nonZero = 0, totalSamples = 0;
+                        int kept = 0;
+                        long lastLog = System.currentTimeMillis();
+                        try {
+                            InputStream in = System.in;
+                            while (running[0]) {
+                                int n = in.read(buf, kept, buf.length - kept);
+                                if (n < 0) break;
+                                int total = kept + n;
+                                int whole = total - (total % 2);
+                                if (whole > 0) {
+                                    totalSamples += whole / 2;
+                                    int w = activeTrk.write(buf, 0, whole, AudioTrack.WRITE_NON_BLOCKING);
+                                    if (w > 0) writes++;
+                                    else if (w < 0) writeErrs++;
+                                    if (peakAbs(buf, whole) > 5) nonZero++;
+                                    long now = System.currentTimeMillis();
+                                    if (now - lastLog >= 1000) {
+                                        log.printf("[%s] [CALL:UL] writes=%d writeErrs=%d samples=%d nonZero=%d underruns=%d peak=%d rms=%.1f dBFS routed=%s%n",
+                                            ts(), writes, writeErrs, totalSamples, nonZero, activeTrk.getUnderrunCount(),
+                                            peakAbs(buf, whole), rmsDbfs(buf, whole), routedStr(activeTrk.getRoutedDevice()));
+                                        lastLog = now;
+                                    }
                                 }
+                                kept = total - whole;
+                                if (kept > 0) buf[0] = buf[whole];
                             }
-                            kept = total - whole;
-                            if (kept > 0) buf[0] = buf[whole];
+                        } catch (IOException ignored) {
+                        } finally {
+                            log.println("[" + ts() + "] [CALL:UL] stopped writes=" + writes + " writeErrs=" + writeErrs + " samples=" + totalSamples + " nonZero=" + nonZero);
                         }
-                    } catch (IOException ignored) {
-                    } finally {
-                        log.println("[CALL:UL] stopped writes=" + writes + " writeErrs=" + writeErrs + " nonZero=" + nonZero);
-                    }
-                }, "poc-uplink");
-                ul.setDaemon(true);
-                ul.start();
-            } else if (trk != null) {
-                log.println("[CALL] passive watch-call mode: uplink AudioTrack initialized & released without writing audio.");
-                trk.release();
-                trk = null;
-            }
+                    }, "poc-uplink");
+                    ul.setDaemon(true);
+                    ul.start();
+                } else if (trk != null) {
+                    log.println("[" + ts() + "] [CALL] passive watch-call mode: uplink AudioTrack initialized & released without writing audio.");
+                    trk.release();
+                    trk = null;
+                }
 
-            byte[] dlBuf = new byte[CHUNK_BYTES];
-            long reads = 0, readErrs = 0, nonZero = 0;
-            int maxPeak = 0;
-            long lastLog = System.currentTimeMillis();
-            int callEndTicks = 0;
-            while (running[0]) {
-                int n = rec.read(dlBuf, 0, dlBuf.length);
-                if (n > 0) {
-                    reads++;
-                    int p = peakAbs(dlBuf, n);
-                    if (p > maxPeak) maxPeak = p;
-                    if (p > 5) nonZero++;
-                    if (uplinkLive) {
-                        pcmOut.write(dlBuf, 0, n);
-                        pcmOut.flush();
-                    }
-                    long now = System.currentTimeMillis();
-                    if (now - lastLog >= 1000) {
-                        log.printf("[CALL:DL] mode=%d reads=%d readErrs=%d nonZero=%d peak=%d rms=%.1f dBFS routed=%s%n",
-                            am.getMode(), reads, readErrs, nonZero, p, rmsDbfs(dlBuf, n), routedStr(rec.getRoutedDevice()));
-                        lastLog = now;
-                    }
-                } else if (n < 0) {
-                    readErrs++;
-                    log.println("[CALL:DL] readError=" + n);
-                    break;
-                } else {
-                    Thread.sleep(10);
-                }
-                if (am.getMode() != AudioManager.MODE_IN_CALL) {
-                    if (++callEndTicks > 25) {
-                        log.println("[CALL] left MODE_IN_CALL (" + am.getMode() + "), stopping.");
+                byte[] dlBuf = new byte[CHUNK_BYTES];
+                long reads = 0, readErrs = 0, nonZero = 0, totalSamples = 0;
+                int maxPeak = 0;
+                long lastLog = System.currentTimeMillis();
+                int callEndTicks = 0;
+                while (running[0]) {
+                    int n = rec.read(dlBuf, 0, dlBuf.length);
+                    if (n > 0) {
+                        reads++;
+                        totalSamples += n / 2;
+                        int p = peakAbs(dlBuf, n);
+                        if (p > maxPeak) maxPeak = p;
+                        if (p > 5) nonZero++;
+                        if (uplinkLive) {
+                            pcmOut.write(dlBuf, 0, n);
+                            pcmOut.flush();
+                        }
+                        long now = System.currentTimeMillis();
+                        if (now - lastLog >= 1000) {
+                            log.printf("[%s] [CALL:DL] mode=%s reads=%d readErrs=%d samples=%d nonZero=%d peak=%d rms=%.1f dBFS routed=%s%n",
+                                ts(), modeName(am.getMode()), reads, readErrs, totalSamples, nonZero, p, rmsDbfs(dlBuf, n), routedStr(rec.getRoutedDevice()));
+                            lastLog = now;
+                        }
+                    } else if (n < 0) {
+                        readErrs++;
+                        log.println("[" + ts() + "] [CALL:DL] readError=" + n);
                         break;
+                    } else {
+                        Thread.sleep(10);
                     }
-                } else {
-                    callEndTicks = 0;
+                    int nowMode = am.getMode();
+                    if (nowMode != lastMode) {
+                        log.println("[" + ts() + "] [CALL] audioMode transition: " + modeName(lastMode) + " -> " + modeName(nowMode));
+                        lastMode = nowMode;
+                    }
+                    if (nowMode != AudioManager.MODE_IN_CALL) {
+                        if (++callEndTicks > 25) {
+                            log.println("[" + ts() + "] [CALL] left MODE_IN_CALL (" + modeName(nowMode) + "), stopping cleanly.");
+                            break;
+                        }
+                    } else {
+                        callEndTicks = 0;
+                    }
                 }
+                running[0] = false;
+                String dlStatus = nonZero > 0 ? "DOWNLINK_SIGNAL_DETECTED" : "DOWNLINK_SILENCE_ONLY";
+                log.printf("[%s] [CALL] DONE status=%s reads=%d readErrs=%d samples=%d nonZero=%d maxPeak=%d%n",
+                    ts(), dlStatus, reads, readErrs, totalSamples, nonZero, maxPeak);
+            } finally {
+                if (rec != null) {
+                    try { rec.stop(); } catch (Throwable ignored) {}
+                    try { rec.release(); } catch (Throwable ignored) {}
+                }
+                if (trk != null) {
+                    try { trk.stop(); } catch (Throwable ignored) {}
+                    try { trk.release(); } catch (Throwable ignored) {}
+                }
+                log.println("[" + ts() + "] [CALL] resources released cleanly.");
             }
-            running[0] = false;
-            rec.stop();
-            rec.release();
-            if (trk != null) {
-                trk.stop();
-                trk.release();
-            }
-            log.printf("[CALL] DONE reads=%d readErrs=%d nonZero=%d maxPeak=%d%n", reads, readErrs, nonZero, maxPeak);
         } catch (Throwable t) {
             log.println("[POC] FATAL=" + t.getClass().getName() + ": " + t.getMessage());
             System.exit(1);

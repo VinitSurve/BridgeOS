@@ -63,21 +63,56 @@ No call occurred and no audio was transmitted. `CallAudioLiveTest.java` has been
 
 ---
 
-## 3. Ready Diagnostic Commands (When Second Phone Is Available)
+## 3. Repeatable Real-SIM Test Procedure (When Trusted Endpoint Is Available)
 
-### Passive Downlink + API Init Test (zero uplink audio transmitted)
+> **Important:** Use a borrowed phone, landline, or another trusted endpoint. **Never** call emergency services for testing. Never assume a second phone is currently available.
+
+Helper script: `tools/call-audio-probe/run-real-sim-test.sh` (does not enable Wireless Debugging, change security settings, or store audio).
+
+### Stage A — Non-Cellular `uid=2000` Loopback (no call required)
 ```bash
-adb shell "CLASSPATH=/data/local/tmp/call_audio_live.dex app_process / CallAudioLiveTest --watch-call --wait 180"
+./tools/call-audio-probe/run-real-sim-test.sh --mic-loopback
 ```
 
-### Non-Cellular Loopback Diagnostic
-```bash
-adb shell "CLASSPATH=/data/local/tmp/call_audio_live.dex app_process / CallAudioLiveTest --mic-loopback"
-```
+### Stage B — Real SIM Downlink Test ONLY (caller → Mac, strictly passive)
+1. Start the passive listener (never injects uplink audio, never records PCM):
+   ```bash
+   ./tools/call-audio-probe/run-real-sim-test.sh --watch-call 180
+   ```
+2. Lock the Redmi 10 Prime (screen off).
+3. Place or receive a real SIM call from a borrowed phone, landline, or trusted endpoint and answer.
+4. Have the remote caller speak briefly for 5–10 seconds, then hang up.
+5. Check the reported status (distinguishes API failure vs silence vs live signal):
+   - `DOWNLINK_API_UNAVAILABLE` → capture API failed to initialize or start.
+   - `DOWNLINK_SILENCE_ONLY` → API opened and read chunks, but `nonZero=0` (exact silence only).
+   - `DOWNLINK_SIGNAL_DETECTED` → API opened and measured live non-zero RMS/peak energy.
+
+### Stage C — Real SIM Uplink Test ONLY (Mac → caller, explicit consent required)
+1. Only run **after** Stage B passes and the external caller consents to a brief test.
+2. Run:
+   ```bash
+   ./tools/call-audio-probe/run-real-sim-test.sh --uplink-live 180
+   ```
+   *(Requires both interactive `YES` confirmation and `--confirm-uplink` inside `CallAudioLiveTest`; bare `--uplink-live` refuses with exit code `4` and transmits zero audio.)*
+3. Pipe live `16 kHz mono 16-bit LE PCM` from the Mac microphone (or a brief controlled test phrase/signal only after consent) into stdin, and confirm with the external caller that they hear it clearly without silence, echo-lock, or call drop.
+
+### Stage D — Full-Duplex Acceptance Gate
+Mark full-duplex calling **PASSED** only when **simultaneously**:
+- The Mac receives live caller audio (`DOWNLINK_SIGNAL_DETECTED` + intelligible playback), **AND**
+- The external caller explicitly confirms hearing the Mac microphone during the same locked-phone SIM call.
 
 ---
 
-## 4. Target BridgeOS Elevated Helper Architecture (If Live Call Passes)
+## 4. Security & Elevated-Mode Notice
+
+- `UID 2000` (`com.android.shell`) and hidden/System `AudioManager` APIs (`isPstnCallAudioInterceptable`, `getCallDownlinkExtractionAudioRecord`, `getCallUplinkInjectionAudioTrack`) are an **experimental elevated mode**, **not** normal public Android application APIs.
+- Ordinary Play-distributed apps cannot hold `CALL_AUDIO_INTERCEPTION`.
+- BridgeOS must **never** expose arbitrary shell-command execution, **never** silently enable Wireless Debugging or alter device security settings, and **never** retain call audio.
+- Local IPC between the normal BridgeOS app and any future elevated helper must remain narrowly scoped to authenticated PCM transport and terminate immediately on disconnect or revocation.
+
+---
+
+## 5. Target BridgeOS Elevated Helper Architecture (If Live Call Passes)
 
 ```
 Normal BridgeOS Android app (unprivileged, Telecom state, UI, pairing)
