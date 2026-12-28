@@ -1,6 +1,7 @@
 import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -15,9 +16,10 @@ import java.lang.reflect.Method;
 
 /**
  * Independent, read-only capability probe for BridgeOS.
- * Checks whether Android 13+ CALL_AUDIO_INTERCEPTION APIs and/or
- * VOICE_DOWNLINK/VOICE_CALL capture are accessible under ADB shell (uid 2000).
- * Does NOT record audio, store files, or modify system settings.
+ * Verifies shell UID 2000 identity, Telephony RX/TX AudioDeviceInfo presence,
+ * Android 13+ CALL_AUDIO_INTERCEPTION APIs, and VOICE_DOWNLINK/VOICE_CALL
+ * dry initialization under ADB shell (uid 2000).
+ * Does NOT record audio, retain call content, or modify system settings.
  */
 public final class CallAudioProbe {
     private static final String SHELL_PKG = "com.android.shell";
@@ -61,6 +63,19 @@ public final class CallAudioProbe {
         }
     }
 
+    private static String describeDevices(AudioDeviceInfo[] devs) {
+        StringBuilder sb = new StringBuilder();
+        boolean hasTelephony = false;
+        for (AudioDeviceInfo d : devs) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(d.getType()).append(':').append(d.getProductName());
+            if (d.getType() == AudioDeviceInfo.TYPE_TELEPHONY) {
+                hasTelephony = true;
+            }
+        }
+        return "hasTelephony=" + hasTelephony + " [" + sb + "]";
+    }
+
     public static void main(String[] args) {
         try {
             if (Looper.myLooper() == null) Looper.prepareMainLooper();
@@ -71,6 +86,16 @@ public final class CallAudioProbe {
             amCtor.setAccessible(true);
             AudioManager am = amCtor.newInstance(ctx);
             System.out.println("audioMode=" + am.getMode() + " (IN_CALL=" + AudioManager.MODE_IN_CALL + ")");
+
+            // 0. Check Telephony RX (input) and TX (output) devices
+            try {
+                AudioDeviceInfo[] inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
+                AudioDeviceInfo[] outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                System.out.println("inputs=" + describeDevices(inputs));
+                System.out.println("outputs=" + describeDevices(outputs));
+            } catch (Throwable t) {
+                System.out.println("devices=ERROR(" + t.getClass().getSimpleName() + ": " + t.getMessage() + ")");
+            }
 
             // 1. Check isPstnCallAudioInterceptable()
             try {
