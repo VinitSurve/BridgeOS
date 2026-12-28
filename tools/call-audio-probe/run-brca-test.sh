@@ -111,8 +111,9 @@ case "$MODE" in
       if grep -q "\[BRCA\] READY" "$HELPER_LOG" 2>/dev/null; then break; fi
       sleep 0.25
     done
-    printf "%s\n" "$TOKEN" | "$MAC_BIN" --live-duplex --confirm-uplink --port "$PORT" --duration 0
-    wait "$HELPER_PID" || true
+    printf "%s\n" "$TOKEN" | "$MAC_BIN" --live-duplex --confirm-uplink --port "$PORT" --duration 10
+    kill "$HELPER_PID" >/dev/null 2>&1 || true
+    wait "$HELPER_PID" >/dev/null 2>&1 || true
     grep -E "\[BRCA" "$HELPER_LOG" || true
     ;;
   *)
