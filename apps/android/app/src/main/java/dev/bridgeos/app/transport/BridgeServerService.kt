@@ -1621,10 +1621,51 @@ class BridgeServerService : Service() {
                 if (text.isNotEmpty()) clipboardSync.applyRemoteClipboard(text, sensitive)
             }
             "contacts.list_req" -> {
-                sendSignedToActiveMac(
-                    "contacts.list_res",
-                    JSONObject().put("contacts", commsProvider.queryContacts()),
-                )
+                val syncId = p.optString("syncId", "").ifEmpty { java.util.UUID.randomUUID().toString() }
+                mediaIoScope.launch {
+                    val result = commsProvider.queryAllContacts()
+                    if (result.permissionDenied || result.error != null) {
+                        sendSignedToActiveMac(
+                            "contacts.list_res",
+                            JSONObject().apply {
+                                put("syncId", syncId)
+                                put("batchIndex", 0)
+                                put("totalBatches", 1)
+                                put("totalContacts", 0)
+                                put("totalRawContacts", 0)
+                                put("isComplete", true)
+                                put("permissionDenied", result.permissionDenied)
+                                put("error", result.error ?: "Contacts permission required")
+                                put("contacts", org.json.JSONArray())
+                                put("accounts", org.json.JSONArray())
+                            },
+                        )
+                        return@launch
+                    }
+                    val all = result.contacts
+                    val batchSize = 80
+                    val totalBatches = maxOf(1, (all.size + batchSize - 1) / batchSize)
+                    Log.i(TAG, "[CONTACTS] syncId=$syncId totalContacts=${all.size} rawContacts=${result.totalRawContacts} batches=$totalBatches")
+                    for (batchIdx in 0 until totalBatches) {
+                        val fromIdx = batchIdx * batchSize
+                        val toIdx = minOf(all.size, fromIdx + batchSize)
+                        val arr = org.json.JSONArray()
+                        for (i in fromIdx until toIdx) arr.put(all[i])
+                        sendSignedToActiveMac(
+                            "contacts.list_res",
+                            JSONObject().apply {
+                                put("syncId", syncId)
+                                put("batchIndex", batchIdx)
+                                put("totalBatches", totalBatches)
+                                put("totalContacts", all.size)
+                                put("totalRawContacts", result.totalRawContacts)
+                                put("isComplete", batchIdx == totalBatches - 1)
+                                if (batchIdx == 0) put("accounts", result.accounts)
+                                put("contacts", arr)
+                            },
+                        )
+                    }
+                }
             }
             "calls.logs_req" -> {
                 sendSignedToActiveMac(

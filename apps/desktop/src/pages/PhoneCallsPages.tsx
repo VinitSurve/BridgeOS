@@ -21,6 +21,7 @@ import type {
   CallAudioRoute,
   CallLogEntry,
   ContactRecord,
+  ContactSyncStatus,
   TransportMode,
 } from "@bridgeos/shared-types";
 import {
@@ -36,6 +37,7 @@ interface PhonePageProps {
   connected: boolean;
   transportMode: TransportMode;
   contacts: ContactRecord[];
+  contactSyncStatus?: ContactSyncStatus | null;
   activeCall: ActiveCallStatus | null;
   callAudioBridge?: CallAudioBridgeStatus | null;
   callActionFeedback?: string;
@@ -70,6 +72,7 @@ export function PhonePage({
   connected,
   transportMode,
   contacts,
+  contactSyncStatus,
   activeCall,
   callAudioBridge,
   callActionFeedback,
@@ -82,6 +85,7 @@ export function PhonePage({
 }: PhonePageProps) {
   const [dialInput, setDialInput] = useState("");
   const [search, setSearch] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -111,11 +115,32 @@ export function PhonePage({
     );
   }
 
-  const filteredContacts = contacts.filter(
-    (c) =>
-      c.displayName.toLowerCase().includes(search.toLowerCase()) ||
-      c.phoneNumbers.some((p) => p.number.includes(search)),
-  );
+  const sourceOptions = Array.from(
+    new Set(contacts.map((c) => c.sourceLabel).filter((s): s is string => Boolean(s))),
+  ).sort();
+
+  const contactRank = (c: ContactRecord) =>
+    c.displayName === "Unnamed Contact" ? 2 : c.phoneNumbers.length === 0 ? 1 : 0;
+  const filteredContacts = [...contacts]
+    .sort((a, b) => contactRank(a) - contactRank(b) || a.displayName.localeCompare(b.displayName))
+    .filter((c) => {
+    const matchesSource = sourceFilter === "all" || c.sourceLabel === sourceFilter;
+    if (!matchesSource) return false;
+    if (!search.trim()) return true;
+    const q = search.toLowerCase();
+    return (
+      c.displayName.toLowerCase().includes(q) ||
+      c.phoneNumbers.some((p) => p.number.includes(search)) ||
+      (c.emails ?? []).some((em) => em.toLowerCase().includes(q))
+    );
+  });
+
+  const syncSubtitle =
+    contactSyncStatus?.state === "error"
+      ? `Sync error: ${contactSyncStatus.error ?? "Permission denied"}`
+      : contactSyncStatus?.state === "syncing"
+        ? `Syncing ${contactSyncStatus.received} of ${contactSyncStatus.totalFound} contacts (${contactSyncStatus.batchesReceived}/${contactSyncStatus.totalBatches} batches)…`
+        : `${contacts.length} synced contacts${contactSyncStatus && contactSyncStatus.totalFound > contacts.length ? ` of ${contactSyncStatus.totalFound}` : ""}`;
 
   const isWebRtc = transportMode === "webrtc_direct" || transportMode === "webrtc_turn";
 
@@ -123,7 +148,7 @@ export function PhonePage({
     <>
       <PageHeader
         title="Phone"
-        subtitle={`${contacts.length} synced contacts`}
+        subtitle={syncSubtitle}
         action={
           <button type="button" className="btn" onClick={onRefreshContacts}>
             <RefreshCw size={15} /> Sync Contacts
@@ -327,12 +352,37 @@ export function PhonePage({
 
         {/* Readable Contacts List */}
         <div className="card phone-contacts-card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <span style={{ fontWeight: 600, fontSize: 17 }}>Contacts ({contacts.length})</span>
-            <button type="button" className="btn" onClick={onRefreshContacts}>
-              <RefreshCw size={14} /> Sync
-            </button>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <span style={{ fontWeight: 600, fontSize: 17 }}>
+              Contacts ({filteredContacts.length}{sourceFilter !== "all" ? ` / ${contacts.length}` : ""})
+            </span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              {sourceOptions.length > 0 && (
+                <select
+                  className="input"
+                  style={{ height: 32, padding: "0 8px", fontSize: 13, width: "auto", maxWidth: 165 }}
+                  value={sourceFilter}
+                  onChange={(e) => setSourceFilter(e.target.value)}
+                  aria-label="Contact account source"
+                >
+                  <option value="all">All ({contacts.length})</option>
+                  {sourceOptions.map((src) => (
+                    <option key={src} value={src}>
+                      {src} ({contacts.filter((c) => c.sourceLabel === src).length})
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button type="button" className="btn" onClick={onRefreshContacts}>
+                <RefreshCw size={14} /> Sync
+              </button>
+            </div>
           </div>
+          {contactSyncStatus?.state === "error" && (
+            <div style={{ fontSize: 13, color: "var(--apple-red)", marginBottom: 10 }}>
+              {contactSyncStatus.error || "Contacts permission required on Android."}
+            </div>
+          )}
           <div style={{ position: "relative", marginBottom: 12 }}>
             <Search size={15} style={{ position: "absolute", left: 12, top: 11, color: "var(--apple-label-3)" }} />
             <input
@@ -373,8 +423,11 @@ export function PhonePage({
                         <div style={{ fontWeight: 600, fontSize: 15.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                           {c.displayName}
                         </div>
-                        <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)" }}>
-                          {c.phoneNumbers[0]?.number ?? "No number"}
+                        <div className="tabular" style={{ fontSize: 13.5, color: "var(--apple-label-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {c.phoneNumbers.length > 0
+                            ? `${c.phoneNumbers[0]!.number}${c.phoneNumbers.length > 1 ? ` (+${c.phoneNumbers.length - 1})` : ""}`
+                            : c.emails?.[0] ?? "No number"}
+                          {c.sourceLabel ? ` · ${c.sourceLabel}` : ""}
                         </div>
                       </div>
                     </div>

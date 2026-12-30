@@ -141,7 +141,30 @@ export interface ContactRecord {
   id: string;
   displayName: string;
   phoneNumbers: Array<{ number: string; typeLabel: string }>;
+  emails?: string[];
+  accountType?: string;
+  accountName?: string;
+  sourceLabel?: string;
   starred: boolean;
+}
+
+export interface ContactAccountSummary {
+  sourceLabel: string;
+  accountType: string;
+  accountName: string;
+  count: number;
+}
+
+export interface ContactSyncStatus {
+  syncId: string;
+  state: "idle" | "syncing" | "complete" | "error";
+  totalFound: number;
+  totalRawContacts?: number;
+  received: number;
+  batchesReceived: number;
+  totalBatches: number;
+  accounts: ContactAccountSummary[];
+  error?: string;
 }
 
 export interface SmsThread {

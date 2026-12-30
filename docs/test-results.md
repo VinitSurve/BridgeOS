@@ -114,3 +114,19 @@ Recorded on **2026-12-27** using:
   - `hfp_sdp_hf_test` / `hfp_sdp_only_test` (`IOBluetoothSDPServiceRecord.publishedServiceRecordWithDictionary` with `0x111E`): `bluetoothd` logged `There is already a service handling <private> with handle 4F49111F` and returned Apple's existing HFP-AG (`0x111F`, RFCOMM ch `8`) record instead of creating an `0x111E` HF record.
   - `hfp_connect_test` (`IOBluetoothHandsFreeDevice` after 1.5 s `NSRunLoop` coordinator warmup) & `hfp_rfcomm_diag`: encryption succeeded (`Stack.SECMGR: Security level 2: state ENCRYPTED, Enforcement complete with OI_OK`), then Redmi rejected RFCOMM ch `1` (`Server.RFCOMMChannel: rfcommConnected for link: 0x2, frameSize: 0x0, result: 0x391` / `913`, `handsFree:connected:` never succeeded: `connected=0 isConnected=0 isSCO=0`). Control test over the identical ACL link connecting to RFCOMM ch `19` (`PBAP`) succeeded in 313 ms (`openComplete ch=19 status=0x0 isOpen=1`).
   - Detailed findings documented in `docs/calling-limitations.md`.
+
+## 10. Full-Account Contact Synchronization (558 / 558) (2026-12-30)
+
+- **Root Cause**:
+  1. `ContactsSmsProvider.queryContacts(limit = 250)` previously capped queries at 250 rows and queried only `CommonDataKinds.Phone`, dropping contacts without phone numbers and truncating at 250.
+  2. After Android switched to 80-contact batch streaming (`7` batches = `80, 80, 80, 80, 80, 80, 78` = `558`), `/Applications/BridgeOS.app` was still running an older build that replaced `contacts` on each `contacts.list_res`, leaving only the final 78-contact batch.
+  3. Additionally, `App.tsx` had a race condition where out-of-order async verification of `batchIndex === 1` before `batchIndex === 0` could reset the accumulator.
+- **Automated Tests**:
+  - `pnpm --filter @bridgeos/desktop typecheck` — **Passed**
+  - `pnpm --filter @bridgeos/desktop test` — **19 / 19 passed** (includes `mergeContactBatch` test verifying 558 contacts across 7 out-of-order & duplicate batches, contacts without phone numbers, multiple phone numbers, emails, Google + Airtel sources, and `READ_CONTACTS` error handling)
+  - `cargo test` (`apps/desktop/src-tauri`) — **8 passed, 0 failed, 1 ignored** (`real_device_embedded_scrcpy_stream_and_uhid_control`)
+  - `./gradlew testDebugUnitTest` (`apps/android`) — **Passed**
+- **Real-Device Verification (`/Applications/BridgeOS.app` PID `29514` ↔ Redmi 10 Prime `22011119TI`)**:
+  - Built and installed `/Applications/BridgeOS.app` (`14.00 MiB`).
+  - Android logcat (`BridgeOSService`): `[CONTACTS] totalContacts=558 rawContacts=1014 batches=7`.
+  - Live Phone Page screenshot (`phase_l_phone_558.png`): displays `558 synced contacts`, `Contacts (558)`, and source filter `All (558)`, `Google (survevinit5006@gmail.com) (411)`, `USIM (147)` — exact 1:1 match with Android's 558 contacts (`411 + 147 = 558`).

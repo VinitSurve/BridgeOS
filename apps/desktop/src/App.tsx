@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebRtcCallAudioClient } from "./services/webrtcCallAudio";
+import { mergeContactBatch, type ContactSyncAccumulator } from "./services/contactSync";
 import { QuickLookModal, type FilePreviewPayload, type StreamDiagnostics } from "./components/QuickLookModal";
 
 function isPhysicalUsbSerial(serial: string): boolean {
@@ -28,6 +29,7 @@ import type {
   CallLogEntry,
   ClipboardItem,
   ContactRecord,
+  ContactSyncStatus,
   DeviceIdentity,
   DeviceTelemetry,
   FileEntry,
@@ -105,6 +107,8 @@ export function App() {
   const [notifications, setNotifications] = useState<AndroidNotificationItem[]>([]);
   const [clipboardHistory, setClipboardHistory] = useState<ClipboardItem[]>([]);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
+  const [contactSyncStatus, setContactSyncStatus] = useState<ContactSyncStatus | null>(null);
+  const contactSyncBatchRef = useRef<ContactSyncAccumulator | null>(null);
   const [callLogs, setCallLogs] = useState<CallLogEntry[]>([]);
   const [activeCall, setActiveCall] = useState<ActiveCallStatus | null>(null);
   const [callAudioBridge, setCallAudioBridge] = useState<CallAudioBridgeStatus | null>(null);
@@ -724,9 +728,15 @@ export function App() {
         ]);
         break;
       }
-      case "contacts.list_res":
-        if (Array.isArray(payload.contacts)) setContacts(payload.contacts as ContactRecord[]);
+      case "contacts.list_res": {
+        const merged = mergeContactBatch(contactSyncBatchRef.current, payload);
+        contactSyncBatchRef.current = merged.accumulator;
+        setContactSyncStatus(merged.status);
+        if (merged.contacts) {
+          setContacts(merged.contacts);
+        }
         break;
+      }
       case "calls.logs_res":
         if (Array.isArray(payload.logs)) setCallLogs(payload.logs as CallLogEntry[]);
         break;
@@ -1929,6 +1939,7 @@ export function App() {
               connected={connected}
               transportMode={transportMode}
               contacts={contacts}
+              contactSyncStatus={contactSyncStatus}
               activeCall={activeCall}
               callAudioBridge={callAudioBridge}
               onCallAudioAction={(action) => {
@@ -1977,7 +1988,7 @@ export function App() {
               }}
               {...(callActionFeedback ? { callActionFeedback } : {})}
               voipActive={voipActive}
-              onRefreshContacts={() => sendMessage("contacts.list_req", {})}
+              onRefreshContacts={() => sendMessage("contacts.list_req", { syncId: `sync-${Date.now()}` })}
               onRefreshCallStatus={() => sendMessage("calls.status_req", {})}
               onToggleVoip={async (enable) => {
                 if (enable) {

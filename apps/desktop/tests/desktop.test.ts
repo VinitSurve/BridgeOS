@@ -19,6 +19,7 @@ import {
   toAvccSample,
 } from "../src/services/h264Decoder";
 import { fitAspectBox } from "../src/pages/MirrorPage";
+import { mergeContactBatch, type ContactSyncAccumulator } from "../src/services/contactSync";
 import {
   MIN_ANDROID_TOUCH_SLOP_ESCAPE_NORM,
   TrackpadGestureArbitrator,
@@ -355,5 +356,60 @@ describe("@bridgeos/desktop", () => {
     expect(appCss).toContain("@media (max-width: 1060px)");
 
     expect(infoPlist).toContain("NSBluetoothAlwaysUsageDescription");
+  });
+
+  it("accumulates 558 contacts across out-of-order and duplicate batches without dropping records", () => {
+    const allContacts = Array.from({ length: 558 }, (_, i) => ({
+      id: `cid-${i + 1}`,
+      displayName: i === 550 ? "No Phone Contact" : `Contact ${i + 1}`,
+      phoneNumbers: i === 550 ? [] : [{ number: `+91980000${String(i).padStart(4, "0")}`, typeLabel: "Mobile" }],
+      emails: i % 3 === 0 ? [`user${i}@example.com`] : [],
+      sourceLabel: i < 411 ? "Google (survevinit5006@gmail.com)" : "airtel +918828179604",
+      starred: i < 5,
+    }));
+
+    const batches = Array.from({ length: 7 }, (_, batchIndex) => ({
+      syncId: "sync-558",
+      batchIndex,
+      totalBatches: 7,
+      totalContacts: 558,
+      totalRawContacts: 1014,
+      isComplete: batchIndex === 6,
+      contacts: allContacts.slice(batchIndex * 80, (batchIndex + 1) * 80),
+      ...(batchIndex === 0
+        ? {
+            accounts: [
+              { sourceLabel: "Google (survevinit5006@gmail.com)", accountType: "com.google", accountName: "survevinit5006@gmail.com", count: 411 },
+              { sourceLabel: "airtel +918828179604", accountType: "com.sim", accountName: "airtel +918828179604", count: 147 },
+            ],
+          }
+        : {}),
+    }));
+
+    // Deliver batch 1 before batch 0, plus duplicate batch 1, then batches 2..6
+    const deliveryOrder = [batches[1]!, batches[0]!, batches[1]!, batches[2]!, batches[3]!, batches[4]!, batches[5]!, batches[6]!];
+    let acc: ContactSyncAccumulator | null = null;
+    let latestContacts: unknown[] | null = null;
+    let latestState = "idle";
+
+    for (const payload of deliveryOrder) {
+      const res = mergeContactBatch(acc, payload);
+      acc = res.accumulator;
+      latestContacts = res.contacts;
+      latestState = res.status.state;
+    }
+
+    expect(latestState).toBe("complete");
+    expect(latestContacts).toHaveLength(558);
+    expect(acc?.batchesSeen.size).toBe(7);
+
+    // Permission denied surfaces error state clearly
+    const errRes = mergeContactBatch(acc, {
+      syncId: "sync-err",
+      permissionDenied: true,
+      error: "READ_CONTACTS permission is not granted on Android.",
+    });
+    expect(errRes.status.state).toBe("error");
+    expect(errRes.status.error).toContain("READ_CONTACTS");
   });
 });

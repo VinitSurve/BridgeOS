@@ -82,58 +82,234 @@ class ContactsSmsProvider(private val context: Context) {
         }
     }
 
-    fun queryContacts(limit: Int = 250): JSONArray {
-        val arr = JSONArray()
-        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return arr
+    data class ContactQueryResult(
+        val contacts: List<JSONObject>,
+        val totalContacts: Int,
+        val totalRawContacts: Int,
+        val accounts: JSONArray,
+        val permissionDenied: Boolean = false,
+        val error: String? = null,
+    )
+
+    private fun friendlySourceLabel(accountType: String?, accountName: String?): String {
+        val t = (accountType ?: "").lowercase()
+        val n = (accountName ?: "").trim()
+        return when {
+            t == "com.google" -> if (n.isNotEmpty()) "Google ($n)" else "Google Contacts"
+            t.contains("sim") || t.contains("usim") || t.contains("icc") ->
+                if (n.isNotEmpty()) n else "SIM Contacts"
+            t.contains("whatsapp") -> "WhatsApp"
+            n.isNotEmpty() && !n.equals("phone", ignoreCase = true) -> n
+            else -> "Device"
+        }
+    }
+
+    fun queryAllContacts(): ContactQueryResult {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ContactQueryResult(
+                contacts = emptyList(),
+                totalContacts = 0,
+                totalRawContacts = 0,
+                accounts = JSONArray(),
+                permissionDenied = true,
+                error = "READ_CONTACTS permission is not granted on Android.",
+            )
+        }
+
         val map = LinkedHashMap<String, JSONObject>()
+        val phoneDedup = HashMap<String, HashSet<String>>()
+        val emailDedup = HashMap<String, HashSet<String>>()
+        val rawAccountsByContact = HashMap<String, Pair<String, String>>()
+        val accountCounts = LinkedHashMap<Triple<String, String, String>, Int>()
+        var rawContactCount = 0
 
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(
-                ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER,
-                ContactsContract.CommonDataKinds.Phone.TYPE,
-                ContactsContract.CommonDataKinds.Phone.STARRED,
-            ),
-            null,
-            null,
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC",
-        )?.use { cursor ->
-            val idIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
-            val nameIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-            val numIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            val typeIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.TYPE)
-            val starIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.STARRED)
+        return try {
+            // 1. Read all active RawContacts to preserve Google, SIM/Airtel, and Device account sources
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.RawContacts.CONTACT_ID,
+                    ContactsContract.RawContacts.ACCOUNT_TYPE,
+                    ContactsContract.RawContacts.ACCOUNT_NAME,
+                ),
+                "${ContactsContract.RawContacts.DELETED} = 0",
+                null,
+                null,
+            )?.use { rc ->
+                val cidIdx = rc.getColumnIndex(ContactsContract.RawContacts.CONTACT_ID)
+                val typeIdx = rc.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_TYPE)
+                val nameIdx = rc.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_NAME)
+                val seenPerContactAccount = HashSet<String>()
+                while (rc.moveToNext()) {
+                    val cid = if (cidIdx >= 0) rc.getString(cidIdx) else null
+                    if (cid.isNullOrEmpty()) continue
+                    rawContactCount++
+                    val accType = if (typeIdx >= 0) (rc.getString(typeIdx) ?: "") else ""
+                    val accName = if (nameIdx >= 0) (rc.getString(nameIdx) ?: "") else ""
+                    val existingPair = rawAccountsByContact[cid]
+                    // Prefer Google or SIM account metadata if multiple raw contacts link into one aggregate contact
+                    if (existingPair == null || (!existingPair.first.contains("google") && accType == "com.google")) {
+                        rawAccountsByContact[cid] = accType to accName
+                    }
+                    val label = friendlySourceLabel(accType, accName)
+                    val triple = Triple(label, accType, accName)
+                    val uniqueKey = "$cid|$accType|$accName"
+                    if (seenPerContactAccount.add(uniqueKey)) {
+                        accountCounts[triple] = (accountCounts[triple] ?: 0) + 1
+                    }
+                }
+            }
 
-            while (cursor.moveToNext() && map.size < limit) {
-                val cid = cursor.getString(idIdx) ?: continue
-                val name = cursor.getString(nameIdx) ?: "Unknown"
-                val num = cursor.getString(numIdx) ?: continue
-                val typeLabel = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
-                    context.resources,
-                    cursor.getInt(typeIdx),
-                    "Mobile",
-                ).toString()
-                val starred = cursor.getInt(starIdx) == 1
-
-                val existing = map.getOrPut(cid) {
-                    JSONObject().apply {
+            // 2. Read EVERY aggregate contact (including contacts with or without phone numbers)
+            context.contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.Contacts._ID,
+                    ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
+                    ContactsContract.Contacts.STARRED,
+                ),
+                null,
+                null,
+                "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} COLLATE NOCASE ASC",
+            )?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(ContactsContract.Contacts._ID)
+                val nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+                val starIdx = c.getColumnIndex(ContactsContract.Contacts.STARRED)
+                while (c.moveToNext()) {
+                    val cid = c.getString(idIdx) ?: continue
+                    val displayName = (if (nameIdx >= 0) c.getString(nameIdx) else null)?.takeIf { it.isNotBlank() } ?: "Unnamed Contact"
+                    val starred = if (starIdx >= 0) c.getInt(starIdx) == 1 else false
+                    val (accType, accName) = rawAccountsByContact[cid] ?: ("" to "")
+                    val srcLabel = friendlySourceLabel(accType, accName)
+                    map[cid] = JSONObject().apply {
                         put("id", cid)
-                        put("displayName", name)
+                        put("displayName", displayName)
                         put("phoneNumbers", JSONArray())
+                        put("emails", JSONArray())
+                        put("accountType", accType)
+                        put("accountName", accName)
+                        put("sourceLabel", srcLabel)
                         put("starred", starred)
                     }
                 }
-                existing.getJSONArray("phoneNumbers").put(
+            }
+
+            // 3. Attach ALL phone numbers per contact
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.TYPE,
+                    ContactsContract.CommonDataKinds.Phone.LABEL,
+                    ContactsContract.CommonDataKinds.Phone.STARRED,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val typeIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
+                val customLabelIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LABEL)
+                val starIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
+
+                while (cursor.moveToNext()) {
+                    val cid = cursor.getString(idIdx) ?: continue
+                    val num = cursor.getString(numIdx)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val customLabel = if (customLabelIdx >= 0) cursor.getString(customLabelIdx) else null
+                    val phoneType = if (typeIdx >= 0) cursor.getInt(typeIdx) else ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    val typeLabel = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
+                        context.resources,
+                        phoneType,
+                        customLabel ?: "Mobile",
+                    ).toString()
+
+                    val record = map.getOrPut(cid) {
+                        val (accType, accName) = rawAccountsByContact[cid] ?: ("" to "")
+                        JSONObject().apply {
+                            put("id", cid)
+                            put("displayName", (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: "Unnamed Contact")
+                            put("phoneNumbers", JSONArray())
+                            put("emails", JSONArray())
+                            put("accountType", accType)
+                            put("accountName", accName)
+                            put("sourceLabel", friendlySourceLabel(accType, accName))
+                            put("starred", if (starIdx >= 0) cursor.getInt(starIdx) == 1 else false)
+                        }
+                    }
+                    val normalizedKey = num.replace(Regex("[\\s()-]"), "") + "|" + typeLabel
+                    val seen = phoneDedup.getOrPut(cid) { HashSet() }
+                    if (seen.add(normalizedKey)) {
+                        record.getJSONArray("phoneNumbers").put(
+                            JSONObject().apply {
+                                put("number", num)
+                                put("typeLabel", typeLabel)
+                            },
+                        )
+                    }
+                }
+            }
+
+            // 4. Attach email addresses where present
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+                    ContactsContract.CommonDataKinds.Email.ADDRESS,
+                ),
+                null,
+                null,
+                null,
+            )?.use { ec ->
+                val cidIdx = ec.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
+                val addrIdx = ec.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.ADDRESS)
+                while (ec.moveToNext()) {
+                    val cid = ec.getString(cidIdx) ?: continue
+                    val addr = ec.getString(addrIdx)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val record = map[cid] ?: continue
+                    val seen = emailDedup.getOrPut(cid) { HashSet() }
+                    if (seen.add(addr.lowercase())) {
+                        record.getJSONArray("emails").put(addr)
+                    }
+                }
+            }
+
+            val accountsArr = JSONArray()
+            for ((triple, count) in accountCounts.entries.sortedByDescending { it.value }) {
+                accountsArr.put(
                     JSONObject().apply {
-                        put("number", num)
-                        put("typeLabel", typeLabel)
+                        put("sourceLabel", triple.first)
+                        put("accountType", triple.second)
+                        put("accountName", triple.third)
+                        put("count", count)
                     },
                 )
             }
+
+            val list = map.values.toList()
+            ContactQueryResult(
+                contacts = list,
+                totalContacts = list.size,
+                totalRawContacts = rawContactCount,
+                accounts = accountsArr,
+            )
+        } catch (e: Exception) {
+            ContactQueryResult(
+                contacts = emptyList(),
+                totalContacts = 0,
+                totalRawContacts = 0,
+                accounts = JSONArray(),
+                error = e.message ?: "Failed to query Android contacts",
+            )
         }
-        map.values.forEach { arr.put(it) }
+    }
+
+    fun queryContacts(): JSONArray {
+        val arr = JSONArray()
+        queryAllContacts().contacts.forEach { arr.put(it) }
         return arr
     }
 
